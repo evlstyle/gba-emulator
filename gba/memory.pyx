@@ -1,5 +1,25 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""GBA memory bus — routes reads/writes to the correct memory region."""
+"""GBA memory bus — routes reads/writes to the correct memory region.
+
+This is the pure-Cython fallback memory bus implementation.  The primary path
+uses the C core (CMemory in core_wrapper.pyx).  Both implementations present
+the same interface to the CPU and other subsystems.
+
+GBA memory map (see GBATEK "GBA Memory Map"):
+  0x00000000-0x00003FFF  BIOS ROM (16 KB, read-only after boot)
+  0x02000000-0x0203FFFF  EWRAM (256 KB, 16-bit bus, 2 wait states)
+  0x03000000-0x03007FFF  IWRAM (32 KB, 32-bit bus, fast)
+  0x04000000-0x040003FF  IO Registers (1 KB)
+  0x05000000-0x050003FF  Palette RAM (1 KB, BG + OBJ palettes)
+  0x06000000-0x06017FFF  VRAM (96 KB, mirrored with wrap at 0x18000)
+  0x07000000-0x070003FF  OAM (1 KB, 128 sprites × 8 bytes)
+  0x08000000-0x09FFFFFF  Game Pak ROM (up to 32 MB, mirrored at 0x0A/0x0C)
+  0x0E000000-0x0E00FFFF  Game Pak SRAM (64 KB, 8-bit bus)
+
+Address mirroring: each region repeats at its natural alignment boundary.
+ROM is read-only (writes are ignored).  VRAM mirrors with a special rule:
+addresses 0x18000-0x1FFFF mirror back to 0x10000-0x17FFF (not to 0x00000).
+"""
 
 cimport cython
 
@@ -39,6 +59,12 @@ cdef class Memory:
         self.bios[:len(data)] = data
 
     cdef tuple _region(self, unsigned int addr):
+        """Decode address to (region_bytearray, offset_within_region).
+
+        Uses bits 24-27 of the address to select the memory region (page),
+        then applies the appropriate mask for mirroring within that region.
+        Returns (None, -1) for unmapped addresses.
+        """
         cdef unsigned int page, offset, rom_len
         page = (addr >> 24) & 0xFF
         if page == 0x00:
@@ -52,6 +78,8 @@ cdef class Memory:
         if page == 0x05:
             return self.palette, addr & (PALETTE_SIZE - 1)
         if page == 0x06:
+            # VRAM mirroring: 96KB total (0x18000 bytes).
+            # Addresses 0x18000-0x1FFFF mirror to 0x10000-0x17FFF (last 32KB).
             offset = addr & 0x1FFFF
             if offset >= VRAM_SIZE:
                 offset -= 0x8000

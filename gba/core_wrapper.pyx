@@ -1,5 +1,22 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""Cython wrapper around the C core (CPU + memory bus)."""
+"""Cython wrapper around the C core (CPU + memory bus).
+
+This module is the bridge between the high-performance C core (which handles
+the CPU execution loop and memory bus routing) and the Cython subsystem objects
+(DMA, Timers, APU).  The key mechanism is an IO-write callback: whenever the
+C core writes to an IO register, it invokes _io_write_callback which dispatches
+to the appropriate Cython subsystem.
+
+Architecture:
+    C core (gba_core.h)  ──io_write_cb──►  _io_write_callback (this module)
+         │                                        │
+         │                                        ├─► DMA.write_control()
+         │                                        ├─► Timers.write_control/reload()
+         │                                        ├─► APU.write_fifo_a/b()
+         │                                        └─► APU.reset_fifo_a/b()
+         ▼
+    CMemory / CCPU  ◄──── used by emulator.py main loop
+"""
 
 from libc.stdint cimport uint8_t, uint16_t, uint32_t
 from libc.string cimport memcpy
@@ -66,7 +83,9 @@ cdef extern from "c_core/gba_core.h":
 
 
 # ---------------------------------------------------------------------------
-# IO write callback — bridges C → Python for DMA/Timer side effects
+# IO write callback — bridges C → Python for DMA/Timer/FIFO side effects.
+# The C core calls this whenever it writes to the IO register space (0x04000000).
+# We acquire the GIL here because we dispatch to Python/Cython objects.
 # ---------------------------------------------------------------------------
 cdef void _io_write_callback(uint32_t offset, uint32_t val, uint32_t old_val,
                               int width, void *ctx) noexcept with gil:
@@ -81,7 +100,11 @@ cdef class CMemory:
 
     def __cinit__(self):
         gba_mem_init(&self._mem)
+        # Install HLE stubs at BIOS exception vectors so the CPU can detect
+        # whether a real BIOS is loaded (non-zero at vector = real BIOS).
         gba_install_bios_stubs(&self._mem)
+        # Wire up the IO write callback — this is how the C core notifies
+        # us of writes to DMA/Timer/Sound registers.
         self._mem.io_write_cb = _io_write_callback
         self._mem.io_write_ctx = <void*>self
         self.dma = None
@@ -163,19 +186,38 @@ cdef class CMemory:
         io_write16_raw(&self._mem, offset, <uint16_t>val)
 
     cdef void c_request_interrupt(self, unsigned int flag):
+        """Set an IRQ flag bit in IF (0x04000202) without triggering callbacks.
+
+        Uses the raw write path so setting IF doesn't recursively invoke the
+        IO write callback (which would try to dispatch DMA/Timer logic for
+        an unrelated offset).
+        """
         cdef uint16_t current = io_read16(&self._mem, IO_IF)
         io_write16_raw(&self._mem, IO_IF, current | flag)
 
     cpdef request_interrupt(self, unsigned int flag):
         self.c_request_interrupt(flag)
 
-    # ── IO write callback (DMA / Timer dispatch) ──────────────────────
+    # ── IO write callback (DMA / Timer / Sound FIFO dispatch) ────────────
     cdef void _on_io_write(self, uint32_t offset, uint32_t val,
                            uint32_t old_val, int width):
+        """Route IO writes from the C core to the appropriate Cython subsystem.
+
+        This is the hot path for hardware side-effects.  The C core handles the
+        actual byte store into the io[] array; this callback handles the *logic*
+        that certain register writes trigger:
+          - DMA control (0x0B0-0x0DF): latch SAD/DAD/CNT on enable 0→1
+          - Timer control (0x100-0x10F): reload counter on enable 0→1
+          - Sound FIFO (0x0A0-0x0A7): accumulate 32-bit samples
+          - SOUNDCNT_H (0x082): FIFO reset bits
+        """
         cdef unsigned int channel_byte, channel, reg_offset
         cdef unsigned int diff, timer_id
 
-        # DMA registers: 0x0B0 – 0x0DF (4 × 12 bytes)
+        # DMA registers: 0x0B0 – 0x0DF (4 channels × 12 bytes each)
+        # Layout per channel: SAD(4) + DAD(4) + CNT_L(2) + CNT_H(2) = 12 bytes
+        # We only care about CNT_H (offset 10 within each channel block) since
+        # that's where the enable bit lives (bit 15).
         if 0x0B0 <= offset < 0x0E0 and self.dma is not None:
             channel_byte = offset - 0x0B0
             channel = channel_byte // 12
@@ -184,20 +226,26 @@ cdef class CMemory:
                 self.dma.write_control(channel, val & 0xFFFF, old_val & 0xFFFF)
             return
 
-        # Timer registers: 0x100 – 0x10F
+        # Timer registers: 0x100 – 0x10F (4 timers × 4 bytes each)
+        # Layout per timer: TMxCNT_L (reload, 2 bytes) + TMxCNT_H (control, 2 bytes)
         if 0x100 <= offset < 0x110 and self.timers is not None:
             diff = offset - 0x100
-            if diff % 4 == 2:   # TMxCNT_H (control)
+            if diff % 4 == 2:   # TMxCNT_H (control) — enable/prescaler/cascade
                 timer_id = diff // 4
                 self.timers.write_control(timer_id, val & 0xFFFF, old_val & 0xFFFF)
-            elif diff % 4 == 0: # TMxCNT_L (reload)
+            elif diff % 4 == 0: # TMxCNT_L (reload value, not current counter)
                 timer_id = diff // 4
                 self.timers.write_reload(timer_id, val & 0xFFFF)
             return
 
         # Sound FIFO writes: 0x0A0-0x0A3 (FIFO_A) and 0x0A4-0x0A7 (FIFO_B)
-        # C layer splits 32-bit writes into two 16-bit writes (low half, high half)
-        # We accumulate them into a 32-bit value before pushing to FIFO
+        #
+        # The game writes a 32-bit word to push 4 PCM samples into the FIFO.
+        # However, the C core's write32 implementation splits this into two
+        # 16-bit writes: first the low half (offset 0x0A0), then the high half
+        # (offset 0x0A2).  We accumulate the low 16 bits in _fifo_X_pending,
+        # then on the high-half write we combine them into a full 32-bit value
+        # and push all 4 bytes to the APU's ring buffer.
         if offset == 0x0A0 and self.apu is not None and width >= 16:
             self._fifo_a_pending = val & 0xFFFF
             return
@@ -211,7 +259,9 @@ cdef class CMemory:
             self.apu.write_fifo_b(self._fifo_b_pending | ((val & 0xFFFF) << 16))
             return
 
-        # SOUNDCNT_H (0x082): check FIFO reset bits
+        # SOUNDCNT_H (0x082): bits 11 and 15 are "FIFO reset" flags.
+        # Writing 1 clears the respective FIFO (the bit is not stored; it's
+        # a write-only strobe).
         if offset == 0x082 and self.apu is not None:
             if val & (1 << 11):
                 self.apu.reset_fifo_a()
@@ -228,6 +278,7 @@ cdef class CCPU:
     def __cinit__(self, CMemory cmem):
         self._cmem = cmem
         gba_cpu_init(&self._cpu, &cmem._mem)
+        # Cross-link: memory needs CPU pointer for interrupt raising
         cmem._mem.cpu = &self._cpu
 
     cpdef int step(self):

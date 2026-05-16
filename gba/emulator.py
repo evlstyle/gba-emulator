@@ -2,6 +2,18 @@
 
 Creates every hardware component, wires them together, and drives the
 per-frame tick loop:  CPU → Timers → PPU → Input → Interrupts.
+
+Component wiring rationale:
+    • CMemory needs DMA, Timers, and APU so that I/O register writes
+      (e.g. writing DMA control or timer reload) can trigger side effects
+      immediately.
+    • DMA needs Memory for source/dest transfers and the IO interface
+      (CMemory.request_interrupt) to fire DMA-complete IRQs.
+    • PPU needs DMA to trigger HBlank/VBlank DMA transfers at the right time.
+    • Timers need the IO interface for overflow IRQs, and APU for Direct Sound
+      sample clocking (timer overflow triggers DMA audio refill).
+    • APU needs Memory for reading SOUNDCNT registers, and DMA to request FIFO
+      refills when its sample buffers run low.
 """
 
 from gba.core_wrapper import CMemory, CCPU
@@ -19,30 +31,41 @@ class Emulator:
     """Top-level emulator that owns and connects all GBA sub-systems."""
 
     def __init__(self) -> None:
-        # C-backed memory and CPU
+        # --- Core components (C-backed for performance) ---
+        # CMemory implements the full GBA memory map with region-based dispatch.
+        # CCPU is an ARM7TDMI interpreter that operates on CMemory directly.
         self.memory = CMemory()
         self.cpu = CCPU(self.memory)
 
-        # Cython peripherals
+        # --- Peripheral components (Cython for speed, Python-accessible) ---
         self.ppu = PPU(self.memory)
         self.dma = DMA()
         self.timers = Timers()
         self.input = Input()
         self.apu = APU()
 
-        # Wire DMA/Timers into CMemory's IO callback
+        # --- Cross-component wiring ---
+        # CMemory dispatches I/O writes to peripherals that need instant
+        # notification (e.g. enabling a DMA channel, reloading a timer).
         self.memory.dma = self.dma
         self.memory.timers = self.timers
         self.memory.apu = self.apu
 
-        # DMA needs memory access for transfers and IO for IRQs
+        # DMA reads/writes memory for block transfers; uses IO interface to
+        # fire DMA-complete interrupts.
         self.dma.memory = self.memory
-        self.dma.io = self.memory  # CMemory has request_interrupt()
+        self.dma.io = self.memory  # CMemory exposes request_interrupt()
+
+        # PPU triggers HBlank/VBlank DMA at appropriate scanline boundaries.
         self.ppu.dma = self.dma
-        self.timers.io = self.memory  # CMemory has request_interrupt()
+
+        # Timers raise overflow IRQs through the IO interface and clock the
+        # APU's Direct Sound FIFO (timer 0/1 overflow = next sample).
+        self.timers.io = self.memory
         self.timers.apu = self.apu
 
-        # APU needs memory for reading sound control registers
+        # APU reads SOUNDCNT registers from memory and requests DMA refills
+        # when its FIFO buffers drain below threshold.
         self.apu.memory = self.memory
         self.apu.dma = self.dma
 
@@ -75,6 +98,12 @@ class Emulator:
 
     def run_frame(self) -> bool:
         """Execute one full frame of emulation (~280896 cycles).
+
+        Strategy: instead of ticking cycle-by-cycle (which would be ~280K
+        Python-level iterations), we batch execution in scanline-sized chunks
+        of 1232 cycles (960 HDraw + 272 HBlank). This gives 228 iterations
+        per frame — a >1000× reduction in loop overhead while still being
+        granular enough for accurate HBlank timing.
 
         Returns True once the PPU signals that a frame has been completed.
         """

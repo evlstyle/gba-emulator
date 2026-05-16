@@ -2,13 +2,38 @@
  * arm.c — GBA ARM (32-bit) instruction decoder/executor
  *
  * Translated from gba/arm.pyx (Cython) to C.
+ *
+ * Implements the full ARM instruction set used by the ARM7TDMI:
+ *   - Data processing (ALU operations with barrel shifter)
+ *   - Multiply and multiply-accumulate (32-bit and 64-bit)
+ *   - Single data transfer (LDR/STR with addressing modes)
+ *   - Halfword/signed data transfer (LDRH/LDRSH/LDRSB/STRH)
+ *   - Block data transfer (LDM/STM with multiple addressing modes)
+ *   - Branch (B/BL) and Branch Exchange (BX for ARM↔Thumb switch)
+ *   - Software interrupt (SWI)
+ *   - Status register access (MRS/MSR)
+ *   - Atomic swap (SWP/SWPB)
+ *
+ * ARM instruction encoding: all instructions are 32-bit, condition-coded
+ * in bits [31:28]. The condition is checked first; if it fails, the
+ * instruction is a no-op (1 cycle). Bits [27:20] determine the category.
+ *
+ * Cycle counts returned are approximate (no waitstate modeling).
  */
 
 #include "gba_core.h"
 
 /* ====================================================================
  * Shift helpers — return result and carry via pointer
+ *
+ * The ARM barrel shifter can apply LSL, LSR, ASR, or ROR to any operand.
+ * These functions implement the shift logic including the special cases
+ * when shift_amount == 0 or >= 32 (which have defined behavior on ARM7TDMI).
+ * The carry output feeds into the C flag for logical data processing ops.
  * ==================================================================== */
+
+/* Logical Shift Left: shifts value left, vacated bits become 0.
+ * Carry = last bit shifted out (bit 32-amount of original). */
 
 static inline uint32_t shift_lsl(uint32_t val, int amount, int *carry) {
     val &= MASK_32;
@@ -21,6 +46,7 @@ static inline uint32_t shift_lsl(uint32_t val, int amount, int *carry) {
     *carry = 0; return 0;
 }
 
+/* Logical Shift Right: shifts value right, vacated bits become 0. */
 static inline uint32_t shift_lsr(uint32_t val, int amount, int *carry) {
     val &= MASK_32;
     if (amount == 0) { *carry = 0; return val; }
@@ -32,6 +58,7 @@ static inline uint32_t shift_lsr(uint32_t val, int amount, int *carry) {
     *carry = 0; return 0;
 }
 
+/* Arithmetic Shift Right: shifts right, preserving the sign bit. */
 static inline uint32_t shift_asr(uint32_t val, int amount, int *carry) {
     val &= MASK_32;
     if (amount == 0) { *carry = 0; return val; }
@@ -44,6 +71,7 @@ static inline uint32_t shift_asr(uint32_t val, int amount, int *carry) {
     *carry = 0; return 0;
 }
 
+/* Rotate Right: circular rotation, bits shifted out re-enter from the top. */
 static inline uint32_t shift_ror(uint32_t val, int amount, int *carry) {
     val &= MASK_32;
     if (amount == 0) { *carry = 0; return val; }
@@ -57,6 +85,12 @@ static inline uint32_t shift_ror(uint32_t val, int amount, int *carry) {
 
 /* ====================================================================
  * Condition check
+ *
+ * ARM instructions are conditionally executed based on bits [31:28].
+ * 0xE = AL (always execute) is the most common and short-circuited first.
+ * The 16 conditions test combinations of N, Z, C, V flags:
+ *   0=EQ 1=NE 2=CS 3=CC 4=MI 5=PL 6=VS 7=VC
+ *   8=HI 9=LS A=GE B=LT C=GT D=LE E=AL F=NV(never, reserved)
  * ==================================================================== */
 
 static inline int check_cond(uint32_t cpsr, uint32_t cond) {
@@ -86,6 +120,13 @@ static inline int check_cond(uint32_t cpsr, uint32_t cond) {
 
 /* ====================================================================
  * Operand2 decoder for data processing
+ *
+ * ARM data processing instructions have a flexible "operand 2" that can be:
+ *   - An 8-bit immediate rotated right by 2×(4-bit field) (bit 25=1)
+ *   - A register value shifted by an immediate or register amount (bit 25=0)
+ *
+ * The shifter also produces a carry output used by logical ops (AND, ORR, etc.)
+ * when the S bit is set. Arithmetic ops (ADD, SUB) use the ALU carry instead.
  * ==================================================================== */
 
 static inline uint32_t decode_operand2(GBACPU *cpu, uint32_t instruction,
@@ -152,6 +193,10 @@ static inline uint32_t decode_operand2(GBACPU *cpu, uint32_t instruction,
 /* ====================================================================
  * Data Processing (AND, EOR, SUB, RSB, ADD, ADC, SBC, RSC,
  *                  TST, TEQ, CMP, CMN, ORR, MOV, BIC, MVN)
+ *
+ * Encoding: bits [24:21] select the operation (16 total).
+ * TST/TEQ/CMP/CMN are "compare" ops that only set flags (no Rd write).
+ * When S=1 and Rd=PC, CPSR is restored from SPSR (exception return).
  * ==================================================================== */
 
 static int do_data_processing(GBACPU *cpu, uint32_t instruction) {
@@ -287,6 +332,12 @@ static int do_data_processing(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Multiply (MUL, MLA, UMULL, UMLAL, SMULL, SMLAL)
+ *
+ * The ARM7TDMI multiplier operates on 32×32→32 (MUL/MLA) or
+ * 32×32→64 (long multiplies). Note the unusual register encoding:
+ *   - MUL/MLA: Rd=bits[19:16], Rn=bits[15:12] (accumulator for MLA)
+ *   - Long multiply: RdHi=bits[19:16], RdLo=bits[15:12]
+ * Cycle cost varies: MUL=2, MLA=3, long=3-4 (simplified here).
  * ==================================================================== */
 
 static int do_multiply(GBACPU *cpu, uint32_t instruction) {
@@ -394,6 +445,16 @@ static int do_multiply(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Single Data Transfer (LDR, STR, LDRB, STRB)
+ *
+ * Flexible addressing modes: base ± offset (immediate 12-bit or shifted
+ * register), pre/post-indexed, with optional writeback.
+ *
+ * ARM7TDMI quirk: unaligned LDR performs an aligned read then rotates
+ * the result so the addressed byte ends up in bits [7:0]. This is NOT
+ * a fault — many games rely on this behavior for byte extraction.
+ *
+ * LDR to PC: if bit 0 of loaded value is set, switches to Thumb mode
+ * (ARMv4T BX-through-load behavior).
  * ==================================================================== */
 
 static int do_single_transfer(GBACPU *cpu, uint32_t instruction) {
@@ -492,6 +553,12 @@ static int do_single_transfer(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Halfword / Signed Data Transfer (LDRH, STRH, LDRSB, LDRSH)
+ *
+ * Separate encoding from single data transfer (distinguished by bits[7:4]).
+ * Supports unsigned halfword, signed byte (sign-extends to 32-bit), and
+ * signed halfword loads. Only halfword stores are available.
+ * Offset is either an 8-bit immediate (split across bits[11:8] and [3:0])
+ * or a register value.
  * ==================================================================== */
 
 static int do_halfword_transfer(GBACPU *cpu, uint32_t instruction) {
@@ -552,6 +619,18 @@ static int do_halfword_transfer(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Block Data Transfer (LDM, STM)
+ *
+ * Transfers multiple registers to/from memory in a single instruction.
+ * The register list (bits[15:0]) specifies which registers to transfer.
+ * Addressing modes: IB/IA/DB/DA (increment/decrement, before/after).
+ *
+ * S-bit (bit 22) has two different meanings:
+ *   - LDM with PC in list: restores CPSR from SPSR (exception return)
+ *   - Otherwise: accesses User-mode registers regardless of current mode
+ *     (used by OS for context switching)
+ *
+ * The implementation normalizes all modes to ascending address order
+ * and adjusts pre/post accordingly.
  * ==================================================================== */
 
 static int do_block_transfer(GBACPU *cpu, uint32_t instruction) {
@@ -639,6 +718,10 @@ static int do_block_transfer(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Branch (B / BL)
+ *
+ * 24-bit signed offset (shifted left 2) relative to PC.
+ * BL additionally saves return address in LR (PC-4 due to pipeline).
+ * Range: ±32MB from current instruction.
  * ==================================================================== */
 
 static int do_branch(GBACPU *cpu, uint32_t instruction) {
@@ -664,6 +747,10 @@ static int do_branch(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Branch and Exchange (BX)
+ *
+ * Branches to address in Rn. Bit 0 of the target selects the instruction
+ * set: 1=Thumb, 0=ARM. This is the primary mechanism for ARM↔Thumb
+ * interworking on ARMv4T.
  * ==================================================================== */
 
 static int do_branch_exchange(GBACPU *cpu, uint32_t instruction) {
@@ -684,6 +771,13 @@ static int do_branch_exchange(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Software Interrupt (SWI)
+ *
+ * The SWI comment field (bits[23:16] in ARM mode) identifies the BIOS
+ * function number. If a real BIOS is loaded (vector at 0x08 is non-zero),
+ * we enter SVC mode and branch to the vector. Otherwise, we call gba_hle_swi()
+ * for high-level emulation of common BIOS functions.
+ *
+ * Both paths: save CPSR→SPSR_svc, switch to SVC, set LR, disable IRQs.
  * ==================================================================== */
 
 static int do_swi(GBACPU *cpu, uint32_t instruction) {
@@ -717,6 +811,10 @@ static int do_swi(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Single Data Swap (SWP / SWPB)
+ *
+ * Atomic read-modify-write: reads [Rn], writes Rm to [Rn], stores old
+ * value in Rd. Used for semaphores/mutexes. On GBA this is purely
+ * sequential (no multi-core), but we implement it for correctness.
  * ==================================================================== */
 
 static int do_swap(GBACPU *cpu, uint32_t instruction) {
@@ -742,6 +840,16 @@ static int do_swap(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * MSR (write CPSR/SPSR)
+ *
+ * Writes selected fields of CPSR or SPSR. The field_mask (bits[19:16])
+ * selects which bytes of the PSR to modify:
+ *   bit 3 (f): flags byte [31:24] — N,Z,C,V
+ *   bit 2 (s): status byte [23:16] — reserved on ARM7TDMI
+ *   bit 1 (x): extension byte [15:8] — reserved on ARM7TDMI
+ *   bit 0 (c): control byte [7:0] — I,F,T,mode
+ *
+ * User mode can only modify the flags byte (bits[31:24]).
+ * Writing mode bits triggers a proper mode switch.
  * ==================================================================== */
 
 static int do_msr(GBACPU *cpu, uint32_t instruction) {
@@ -794,6 +902,9 @@ static int do_msr(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * MRS (read CPSR/SPSR to register)
+ *
+ * Copies the entire CPSR (or current mode's SPSR) into Rd.
+ * Used to save/restore processor state around critical sections.
  * ==================================================================== */
 
 static int do_mrs(GBACPU *cpu, uint32_t instruction) {
@@ -814,6 +925,13 @@ static int do_mrs(GBACPU *cpu, uint32_t instruction) {
 
 /* ====================================================================
  * Main ARM instruction decoder
+ *
+ * Decodes by testing bit patterns from most to least specific.
+ * Order matters: some encodings overlap (e.g., multiply vs. data processing
+ * both have bits[27:26]=00), so we check distinguishing bits first.
+ *
+ * The ARM7TDMI doesn't have coprocessor instructions (CDP/MCR/MRC/LDC/STC)
+ * — those all trigger undefined instruction exceptions on GBA.
  * ==================================================================== */
 
 int gba_execute_arm(GBACPU *cpu, uint32_t instruction) {

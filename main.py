@@ -2,6 +2,18 @@
 """PyGBA — Game Boy Advance Emulator.
 
 CLI entry point: loads a ROM, opens a pygame window, and runs the main loop.
+
+Architecture:
+    This module owns the host-side I/O: display (pygame) and audio (sounddevice).
+    The emulation itself is delegated to the Emulator class which ticks hardware
+    components each frame and produces a framebuffer + audio sample buffer.
+
+Frame loop (each iteration ≈ 16.7 ms at 60 Hz):
+    1. Event handling — forward key presses/releases to the Input component
+    2. Emulate frame — run ~280 896 CPU cycles (one full GBA frame)
+    3. Push audio   — flush APU sample buffer and write to the audio stream
+    4. Render       — blit the 240×160 RGB framebuffer, upscaled, to the window
+    5. Flip + vsync — present and cap to 60 fps
 """
 
 import sys
@@ -14,6 +26,9 @@ from gba.emulator import Emulator
 
 SCREEN_WIDTH: int = 240
 SCREEN_HEIGHT: int = 160
+
+# The GBA's audio hardware runs at 32 768 Hz (2^15). The APU generates samples
+# at this rate, matching the native timer-driven DMA playback frequency.
 AUDIO_SAMPLE_RATE: int = 32768
 
 
@@ -27,7 +42,10 @@ def main() -> None:
     parser.add_argument("--no-audio", action="store_true", help="Disable audio")
     args = parser.parse_args()
 
-    # --- Pygame setup (skip mixer — we use sounddevice for audio) ---
+    # --- Pygame setup ---
+    # We intentionally avoid pygame.init() because it starts the SDL mixer
+    # subsystem, which grabs the audio device and conflicts with sounddevice.
+    # Instead we cherry-pick only the subsystems we need: display + font.
     pygame.display.init()
     pygame.font.init()
     pygame.key.set_repeat()  # ensure key module is ready
@@ -37,6 +55,13 @@ def main() -> None:
     clock = pygame.time.Clock()
 
     # --- Audio setup: sounddevice for gapless streaming ---
+    # Audio pipeline:
+    #   APU.tick(cycles) accumulates stereo int16 samples at 32 768 Hz.
+    #   APU.flush_samples() returns the buffered bytes (interleaved L/R int16).
+    #   We reshape into an (N, 2) numpy array and pass to sounddevice.write(),
+    #   which plays them through the system's default audio output device.
+    # Using blocksize=0 lets PortAudio choose the optimal block size to
+    # minimise latency while avoiding buffer underruns.
     audio_enabled = not args.no_audio
     sd_stream = None
 

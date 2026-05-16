@@ -3,6 +3,20 @@
  *
  * Routes reads/writes to the correct memory region based on address.
  * Translates the Cython gba/memory.pyx to pure C.
+ *
+ * The GBA address space uses the top byte (bits 24-27) as a region selector:
+ *   0x00 = BIOS       0x02 = EWRAM      0x03 = IWRAM      0x04 = IO
+ *   0x05 = Palette    0x06 = VRAM        0x07 = OAM
+ *   0x08-0x0D = ROM (mirrored across 3 waitstate regions)
+ *   0x0E-0x0F = SRAM/Flash (8-bit bus, flash command protocol)
+ *
+ * IO writes trigger side effects via a callback mechanism — the Cython
+ * layer registers a callback to handle DMA transfers, timer reloads, and
+ * sound FIFO pushes when their control registers are written.
+ *
+ * Flash emulation implements the standard JEDEC command sequence used by
+ * Sanyo LE26FV10N1TS and similar chips. Games detect save type by attempting
+ * the ID command and checking manufacturer/device bytes at offset 0/1.
  */
 
 #include "gba_core.h"
@@ -15,7 +29,10 @@
 /* Resolve a memory region pointer and masked offset for the given address.
  * Returns a pointer to the start of the region, or NULL for unmapped/IO.
  * Sets *out_offset to the byte offset within the region.
- * Sets *out_offset to (uint32_t)-1 for completely unmapped addresses. */
+ * Sets *out_offset to (uint32_t)-1 for completely unmapped addresses.
+ *
+ * The GBA mirrors regions within their natural size (e.g., EWRAM 256KB
+ * repeats every 256KB in the 0x02 page). ROM mirrors within rom_size. */
 static uint8_t *resolve_region(GBAMemory *mem, uint32_t addr, uint32_t *out_offset) {
     uint32_t page = (addr >> 24) & 0xFF;
     uint32_t offset;
@@ -31,13 +48,15 @@ static uint8_t *resolve_region(GBAMemory *mem, uint32_t addr, uint32_t *out_offs
         *out_offset = addr & (IWRAM_SIZE - 1);
         return mem->iwram;
     case 0x04:
-        /* IO is handled separately by callers */
+        /* IO is handled separately by callers (needs side-effect logic) */
         *out_offset = addr & (IO_SIZE - 1);
         return NULL;
     case 0x05:
         *out_offset = addr & (PALETTE_SIZE - 1);
         return mem->palette;
     case 0x06:
+        /* VRAM mirroring: 0x06000000-0x06017FFF is 96KB. Addresses in the
+         * 128KB alias (0x18000-0x1FFFF) wrap back to 0x10000-0x17FFF. */
         offset = addr & 0x1FFFF;
         if (offset >= VRAM_SIZE)
             offset -= 0x8000;
@@ -48,6 +67,8 @@ static uint8_t *resolve_region(GBAMemory *mem, uint32_t addr, uint32_t *out_offs
         return mem->oam;
     case 0x08: case 0x09: case 0x0A: case 0x0B:
     case 0x0C: case 0x0D:
+        /* ROM: three 32MB mirror regions (Wait State 0/1/2).
+         * We don't emulate different waitstates — all ROM accesses are equal. */
         if (mem->rom == NULL || mem->rom_size == 0) {
             *out_offset = (uint32_t)-1;
             return NULL;
@@ -74,12 +95,20 @@ static inline int is_rom_page(uint32_t addr) {
     return page >= 0x08 && page <= 0x0D;
 }
 
-/* IO write16 with side-effect handling */
+/* IO write16 with side-effect handling.
+ * Certain IO registers have hardware-triggered behavior on write:
+ *   - IF (0x202): write-1-to-clear semantics (acknowledge interrupts)
+ *   - DMA (0x0B0-0x0DF): may trigger immediate or scheduled transfers
+ *   - Timer (0x100-0x10F): may reload counter or start/stop timer
+ *   - FIFO (0x0A0-0x0A7): push audio samples (write-only, no storage in IO array)
+ *   - SOUNDCNT_H (0x082): bits 11/15 are self-clearing FIFO reset flags
+ */
 static void io_do_write16(GBAMemory *mem, uint32_t off, uint16_t val) {
     uint16_t old_val;
-    off &= ~1u;
+    off &= ~1u;  /* Force halfword alignment */
 
-    /* IF register: write-to-clear */
+    /* IF register: writing a 1 bit CLEARS that pending interrupt flag.
+     * This is how games acknowledge IRQs — see GBATEK "IE, IF" section. */
     if (off == IO_IF) {
         uint16_t current = io_read16(mem, IO_IF);
         io_write16_raw(mem, IO_IF, current & ~val);
@@ -115,7 +144,9 @@ static void io_do_write16(GBAMemory *mem, uint32_t off, uint16_t val) {
         return;
     }
 
-    /* SOUNDCNT_H (0x082): notify callback for FIFO reset bits */
+    /* SOUNDCNT_H (0x082): bits 11 and 15 are FIFO reset strobes — they
+     * auto-clear and should not be stored. Mask = 0x770F preserves volume/
+     * enable bits. See GBATEK "SOUNDCNT_H" register layout. */
     if (off == 0x082) {
         old_val = io_read16(mem, off);
         io_write16_raw(mem, off, val & 0x770F);  /* mask out reset bits (11,15) */
@@ -129,9 +160,14 @@ static void io_do_write16(GBAMemory *mem, uint32_t off, uint16_t val) {
     io_write16_raw(mem, off, val);
 }
 
-/* IO write8 with side-effect handling */
+/* IO write8 with side-effect handling.
+ * Most 8-bit IO writes just store the byte. Special cases:
+ *   - HALTCNT (0x301): halts the CPU until the next interrupt
+ *   - IF byte writes: same write-1-to-clear as 16-bit, per-byte
+ */
 static void io_do_write8(GBAMemory *mem, uint32_t off, uint8_t val) {
-    /* HALTCNT */
+    /* HALTCNT — writing any value halts the CPU. The CPU wakes on the
+     * next enabled interrupt (checked in gba_cpu_check_interrupts). */
     if (off == IO_HALTCNT) {
         mem->io[off] = val;
         if (mem->cpu) {
@@ -165,7 +201,9 @@ static void io_do_write8(GBAMemory *mem, uint32_t off, uint8_t val) {
     mem->io[off] = val;
 }
 
-/* IO write32 with side-effect handling — split into two 16-bit writes */
+/* IO write32 with side-effect handling — split into two 16-bit writes.
+ * The GBA hardware processes 32-bit IO writes as two sequential 16-bit
+ * writes (low half first), so we mirror that behavior for correctness. */
 static void io_do_write32(GBAMemory *mem, uint32_t off, uint32_t val) {
     off &= ~3u;
     io_do_write16(mem, off, (uint16_t)(val & 0xFFFF));
@@ -184,14 +222,16 @@ void gba_mem_init(GBAMemory *mem) {
     memset(mem->palette, 0, PALETTE_SIZE);
     memset(mem->vram, 0, VRAM_SIZE);
     memset(mem->oam, 0, OAM_SIZE);
-    memset(mem->sram, 0xFF, SRAM_SIZE); /* Flash: erased state = 0xFF */
+    memset(mem->sram, 0xFF, SRAM_SIZE); /* Flash: erased state = 0xFF (all bits set) */
     mem->rom = NULL;
     mem->rom_size = 0;
     mem->io_write_cb = NULL;
     mem->io_write_ctx = NULL;
     mem->cpu = NULL;
 
-    /* Flash emulation: Sanyo LE26FV10N1TS-28 (used by many games including Sonic) */
+    /* Flash emulation defaults: Sanyo LE26FV10N1TS-28 (64KB).
+     * Many commercial games (e.g., Sonic Advance, Pokemon) use this chip.
+     * Manufacturer 0x62 = Sanyo, Device 0x13 = 64KB single-bank. */
     mem->flash_mode = 0;
     mem->flash_cmd_step = 0;
     mem->flash_bank = 0;
@@ -229,9 +269,16 @@ void gba_mem_load_bios(GBAMemory *mem, const uint8_t *data, uint32_t size) {
     memcpy(mem->bios, data, copy_size);
 }
 
-/* ---- Reads ---- */
+/* ---- Reads ----
+ * All reads enforce alignment silently (the GBA bus ignores low address bits
+ * for 16/32-bit accesses). Unaligned 32-bit LDR is handled at the CPU level
+ * with a rotate (ARM7TDMI quirk), not here.
+ */
 
-/* Flash read handler for 0x0E region */
+/* Flash read handler for 0x0E region.
+ * In normal mode, reads come from SRAM (banked for 128KB chips).
+ * In ID mode (entered via 0x90 command), offset 0 returns manufacturer ID
+ * and offset 1 returns device ID — this is how games auto-detect flash type. */
 static uint8_t flash_read8(GBAMemory *mem, uint32_t addr) {
     uint32_t offset = addr & 0xFFFF;
     if (mem->flash_mode == 1) {
@@ -296,9 +343,24 @@ uint32_t gba_mem_read32(GBAMemory *mem, uint32_t addr) {
          | (region[offset + 3] << 24));
 }
 
-/* ---- Writes ---- */
+/* ---- Writes ----
+ * ROM region writes are silently ignored (read-only cartridge bus).
+ * Flash/SRAM writes go through the flash command state machine.
+ */
 
-/* Flash write handler for 0x0E region */
+/* Flash write handler for 0x0E region.
+ *
+ * Implements the JEDEC-standard flash command protocol:
+ *   1. Write 0xAA to 0x5555 (cmd_step 0→1)
+ *   2. Write 0x55 to 0x2AAA (cmd_step 1→2)
+ *   3. Write command byte to 0x5555 (cmd_step 2→execute)
+ *
+ * Commands: 0x90=enter ID, 0xF0=reset, 0x80=erase prepare,
+ *           0x10=chip erase, 0x30=sector erase, 0xA0=write byte,
+ *           0xB0=bank switch (128KB chips only).
+ *
+ * See GBATEK "GBA Cart Backup - Flash ROM" for full protocol details.
+ */
 static void flash_write8(GBAMemory *mem, uint32_t addr, uint8_t val) {
     uint32_t offset = addr & 0xFFFF;
 

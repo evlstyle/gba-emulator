@@ -3,6 +3,28 @@
 
 Renders 240x160 visible pixels at ~60 fps. Supports tile modes (0-2),
 bitmap modes (3-5), sprites, and priority compositing.
+
+Scanline timing (see GBATEK "LCD I/O Display Control"):
+  - Each scanline = 1232 cycles (SCANLINE_CYCLES)
+    - H-draw (visible): 960 cycles (H_DRAW_CYCLES) — pixels rendered here
+    - H-blank: 272 cycles — HBlank IRQ + DMA fires here
+  - Total lines per frame: 228
+    - Lines 0-159: visible (V-draw)
+    - Lines 160-227: V-blank (VBlank IRQ + DMA fires at line 160)
+  - Full frame = 228 × 1232 = 280,896 cycles ≈ 59.73 Hz
+
+Compositing pipeline (per scanline):
+  1. Render each enabled BG layer (lowest priority first → highest overwrites)
+  2. Render sprites (OBJ) on top, respecting per-sprite priority
+  3. Apply windowing (WIN0/WIN1/OBJ window) to mask layers per-pixel
+  4. Apply color effects (alpha blend / brighten / darken) using BLDCNT/BLDALPHA
+  5. Write final RGB to framebuffer
+
+Layer tracking for blending:
+  Each pixel tracks both the "top" layer (what's visible) and the "second"
+  layer (what's behind it).  Alpha blending requires both layers — BLDCNT
+  specifies which layers are blend sources/targets.  The _sl_layer and
+  _sl2_layer arrays track layer IDs (0-3 = BG0-3, 4 = OBJ, 5 = backdrop).
 """
 
 cimport cython
@@ -34,6 +56,8 @@ cdef unsigned int VRAM_SIZE = _VRAM_SIZE
 
 # ---------------------------------------------------------------------------
 # Sprite size lookup: (shape, size) -> (width, height)
+# OAM attr0 bits 14-15 = shape, attr1 bits 14-15 = size
+# See GBATEK "OBJ Attributes" for the full matrix.
 # ---------------------------------------------------------------------------
 _SPRITE_SIZES = {
     # shape 0 — square
@@ -54,17 +78,19 @@ _SPRITE_SIZES = {
 }
 
 # BG screen sizes for regular (non-affine) backgrounds
+# BGCNT bits 14-15 select the screen size.
+# Larger sizes use multiple 32×32-tile screen blocks (SBBs) tiled together.
 _REG_BG_SIZES = [
-    (256, 256),
-    (512, 256),
-    (256, 512),
-    (512, 512),
+    (256, 256),   # 0: 1 SBB (32×32 tiles)
+    (512, 256),   # 1: 2 SBBs horizontal
+    (256, 512),   # 2: 2 SBBs vertical
+    (512, 512),   # 3: 4 SBBs (2×2 grid)
 ]
 
-# Affine BG screen sizes (in pixels)
+# Affine BG screen sizes (in pixels) — always square, one SBB
 _AFF_BG_SIZES = [128, 256, 512, 1024]
 
-# Pre-computed 5-bit → 8-bit LUT
+# Pre-computed 5-bit → 8-bit color LUT (GBA uses 15-bit BGR555 color)
 _5TO8 = [(c << 3) | (c >> 2) for c in range(32)]
 
 
@@ -91,7 +117,13 @@ cdef int _read_tile_pixel_c(
     unsigned int palette_mode,
     unsigned int palette_num,
 ):
-    """Read a single pixel's palette index from tile data in VRAM."""
+    """Read a single pixel's palette index from tile data in VRAM.
+
+    Tile data can be 4bpp (16 colors, 32 bytes/tile) or 8bpp (256 colors,
+    64 bytes/tile).  In 4bpp mode, each byte stores two pixels (low nibble
+    first).  The palette_num selects which of the 16 sub-palettes to use.
+    Returns the raw palette index (0 = transparent).
+    """
     cdef unsigned int addr, byte_val
     if palette_mode == 0:
         # 4bpp: 32 bytes per tile
@@ -200,6 +232,15 @@ cdef class PPU:
 
         Returns ``True`` when a full frame has been completed (VBLANK start),
         signalling the emulator to push the framebuffer to the display.
+
+        State machine:
+          1. Accumulate cycles until H_DRAW_CYCLES (960) → enter H-blank
+             - Set DISPSTAT H-blank flag, fire H-blank IRQ/DMA if enabled
+          2. At SCANLINE_CYCLES (1232) → advance to next line
+             - Clear H-blank flag, increment VCOUNT
+             - If line < 160: render scanline (V-draw)
+             - If line == 160: enter V-blank, fire VBlank IRQ/DMA, return True
+             - If line > 160: remain in V-blank until line wraps at 228
         """
         cdef unsigned int dispstat, vcount, lyc
         self.cycle_counter += cycles
@@ -287,8 +328,18 @@ cdef class PPU:
     cdef list _compute_window_flags(self, int line, unsigned int dispcnt):
         """Compute per-pixel window enable flags for the scanline.
 
-        Returns None if no windowing is active.
-        Bit layout per pixel: 0=BG0, 1=BG1, 2=BG2, 3=BG3, 4=OBJ, 5=ColorFX
+        Returns None if no windowing is active (all layers visible everywhere).
+        When active, returns a list[240] where each element is a 6-bit mask:
+          Bit 0: BG0 visible   Bit 3: BG3 visible
+          Bit 1: BG1 visible   Bit 4: OBJ visible
+          Bit 2: BG2 visible   Bit 5: Color effects enabled
+
+        Window priority (highest to lowest): WIN0 > WIN1 > OBJ_WIN > Outside.
+        Each window region has its own enable mask (set via WININ/WINOUT regs).
+        A pixel's flags are determined by the highest-priority window it falls in.
+
+        Window coordinates can wrap: if X1 > X2, the window covers [X1,240) ∪ [0,X2).
+        Same for vertical Y1 > Y2 wrapping.
         """
         cdef unsigned int win0_en = (dispcnt >> 13) & 1
         cdef unsigned int win1_en = (dispcnt >> 14) & 1
@@ -965,7 +1016,14 @@ cdef class PPU:
         unsigned int palette_mode,
         unsigned int mapping_1d,
     ):
-        """Return palette index for a pixel within a sprite."""
+        """Return palette index for a pixel within a sprite.
+
+        OBJ tile data lives at VRAM 0x10000-0x17FFF.  The tile layout depends
+        on the mapping mode (DISPCNT bit 6):
+          - 1D mapping: tiles are sequential in memory (tile_num advances by
+            sprite_width/8 per row for 4bpp, or *2 for 8bpp)
+          - 2D mapping: tiles are laid out in a 32-wide grid (like a charblock)
+        """
         cdef unsigned int tile_col, tile_row, fine_x, fine_y
         cdef unsigned int tile_num, tile_addr, byte_addr, byte_val
         cdef unsigned int vram_len = VRAM_SIZE
@@ -1004,7 +1062,21 @@ cdef class PPU:
     # ------------------------------------------------------------------
 
     cdef void _apply_color_effects(self, list sr, list sg, list sb):
-        """Apply color effects (alpha blend, brighten, darken) to the scanline."""
+        """Apply color effects (alpha blend, brighten, darken) to the scanline.
+
+        BLDCNT (0x050) controls which effect is active and which layers participate:
+          - Effect 0: None
+          - Effect 1: Alpha blend — mix top (1st target) and bottom (2nd target)
+            using EVA/EVB coefficients from BLDALPHA (0x052).  Formula:
+            result = min(255, top*EVA/16 + bottom*EVB/16)
+          - Effect 2: Brightness increase — blend toward white using EVY from
+            BLDY (0x054).  Formula: result = color + (255 - color) * EVY/16
+          - Effect 3: Brightness decrease — blend toward black.
+            Formula: result = color - color * EVY/16
+
+        Windowing interaction: color effects are only applied where the window
+        flags allow it (bit 5 of the per-pixel window mask must be set).
+        """
         cdef unsigned int bldcnt = self._read_io16(0x50)
         cdef unsigned int effect = (bldcnt >> 6) & 3
         if effect == 0:

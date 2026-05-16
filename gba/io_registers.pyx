@@ -1,5 +1,25 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""GBA I/O register layer — intercepts reads/writes to 0x04000000-0x040003FF."""
+"""GBA I/O register layer — intercepts reads/writes to 0x04000000-0x040003FF.
+
+This is the pure-Cython fallback IO register handler (used when not using the
+C core).  It provides the same side-effect dispatch as core_wrapper's
+_on_io_write callback: DMA control writes, timer control writes, and the
+special write-to-clear semantics of the IF (Interrupt Flag) register.
+
+Key IO registers (offsets relative to 0x04000000):
+  0x000 DISPCNT   - Display control (BG mode, layer enables, OBJ mapping)
+  0x004 DISPSTAT  - Display status (V-blank/H-blank/V-counter flags + IRQ enables)
+  0x006 VCOUNT   - Current scanline (read-only, set by PPU)
+  0x200 IE       - Interrupt Enable (which IRQs are enabled)
+  0x202 IF       - Interrupt Flag (write-1-to-clear: writing a 1 bit clears it)
+  0x208 IME      - Interrupt Master Enable
+  0x301 HALTCNT  - Halt control (writing here halts the CPU)
+
+Write-to-clear for IF:
+  Unlike normal registers, writing to IF *clears* the bits that are written as 1.
+  This is the standard ARM interrupt acknowledge pattern:
+    new_IF = old_IF & ~written_value
+"""
 
 cimport cython
 

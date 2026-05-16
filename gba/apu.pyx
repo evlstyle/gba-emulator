@@ -6,6 +6,19 @@ The GBA generates audio from two subsystems:
   2. PSG: Four legacy channels inherited from GBC (not yet implemented)
 
 Output is generated at 32768 Hz (GBA clock / 512) and streamed to the host.
+
+FIFO playback flow (see GBATEK "GBA Sound DMA"):
+  1. Game writes 4 PCM samples (32 bits) to FIFO register (0x040000A0/A4)
+  2. Timer 0 or 1 overflows at the desired sample rate (e.g. ~16384 Hz)
+  3. On overflow, one byte is consumed from the FIFO → becomes current_sample
+  4. When FIFO level drops to ≤16 bytes, DMA refill is triggered automatically
+  5. Mixer runs at 32768 Hz, producing stereo int16 output from current_sample
+
+The IIR low-pass filter smooths the harsh 8-bit PCM steps:
+  y[n] = y[n-1] + α * (x[n] - y[n-1])
+This is a single-pole exponential moving average with cutoff ≈ α * fs / (2π).
+At α=0.4, fs=32768 Hz, the -3dB point is roughly 2 kHz — enough to remove
+the worst of the quantization staircase while preserving musical detail.
 """
 
 cimport cython
@@ -15,9 +28,9 @@ cimport cython
 # Cycles per output sample = 512 (2^9)
 DEF CYCLES_PER_SAMPLE = 512
 DEF SAMPLE_RATE = 32768
-DEF FIFO_CAPACITY = 32
+DEF FIFO_CAPACITY = 32  # Each FIFO holds 32 bytes (per GBATEK)
 
-# Maximum samples per frame: 280896 / 512 ≈ 549
+# Maximum samples per frame: 280896 cycles/frame / 512 cycles/sample ≈ 549
 DEF MAX_FRAME_SAMPLES = 600
 
 
@@ -121,7 +134,14 @@ cdef class APU:
     # ------------------------------------------------------------------
 
     cpdef on_timer_overflow(self, int timer_id, int overflows):
-        """Called when Timer 0 or 1 overflows."""
+        """Called when Timer 0 or 1 overflows.
+
+        SOUNDCNT_H bit 10 selects FIFO A's timer (0 or 1).
+        SOUNDCNT_H bit 14 selects FIFO B's timer (0 or 1).
+        Each overflow consumes one byte from the FIFO.  The consumed byte
+        becomes the "current sample" held until the next overflow — this is
+        how the sample rate is determined by the timer frequency.
+        """
         cdef unsigned int soundcnt_h
         cdef int fifo_a_timer, fifo_b_timer, i
 
@@ -143,6 +163,12 @@ cdef class APU:
                 self._consume_fifo_b()
 
     cdef void _consume_fifo_a(self):
+        """Pop one byte from FIFO A and interpret as signed 8-bit PCM.
+
+        Raw byte 0-127 is positive, 128-255 is negative (two's complement).
+        When the FIFO drops to ≤16 bytes, we request a DMA refill — the DMA
+        controller will do a 'special' timing transfer to replenish the FIFO.
+        """
         cdef unsigned char raw_byte
         if self.fifo_a_size > 0:
             raw_byte = self.fifo_a[self.fifo_a_read]
@@ -157,6 +183,7 @@ cdef class APU:
             self.dma.check_and_run('special')
 
     cdef void _consume_fifo_b(self):
+        """Pop one byte from FIFO B — same logic as _consume_fifo_a."""
         cdef unsigned char raw_byte
         if self.fifo_b_size > 0:
             raw_byte = self.fifo_b[self.fifo_b_read]
@@ -178,12 +205,20 @@ cdef class APU:
         """Advance the audio mixer by *cycles* CPU cycles.
 
         Generates one output sample every 512 cycles (32768 Hz).
+        The mixer reads SOUNDCNT_H to determine volume and stereo routing,
+        applies the IIR low-pass filter, clamps to int16, and stores in the
+        sample buffer for later retrieval by flush_samples().
         """
         cdef unsigned int soundcnt_h, soundcnt_x
         cdef int sample_a, sample_b, left, right, discard
         cdef bint a_left, a_right, b_left, b_right, a_full_vol, b_full_vol
-        # Low-pass filter coefficient: smooths harsh 8-bit PCM transitions
-        # Lower alpha = more smoothing. ~0.4 gives a ~2kHz cutoff at 32768Hz
+        # Low-pass filter coefficient: smooths harsh 8-bit PCM transitions.
+        # This is the α parameter of a single-pole IIR filter:
+        #   y[n] = y[n-1] + α * (x[n] - y[n-1])
+        # Lower α = more smoothing (heavier low-pass).
+        # α ≈ 0.4 gives a -3dB cutoff around 2 kHz at 32768 Hz sample rate,
+        # which removes high-frequency quantization noise from 8-bit audio
+        # while preserving the musical content.
         cdef double alpha = 0.4
 
         if not self.enabled or self.memory is None:
@@ -235,7 +270,8 @@ cdef class APU:
             if b_right:
                 right += sample_b
 
-            # Apply single-pole IIR low-pass filter to smooth harsh 8-bit steps
+            # Apply single-pole IIR low-pass filter to smooth harsh 8-bit steps.
+            # State variables lpf_left/lpf_right hold the filter memory (y[n-1]).
             self.lpf_left += alpha * (<double>left - self.lpf_left)
             self.lpf_right += alpha * (<double>right - self.lpf_right)
             left = <int>self.lpf_left

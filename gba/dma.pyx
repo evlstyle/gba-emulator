@@ -1,5 +1,26 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""GBA DMA controller — 4 channels with configurable transfer modes."""
+"""GBA DMA controller — 4 channels with configurable transfer modes.
+
+The GBA has 4 DMA channels (0-3) with increasing priority (3 = highest).
+Each channel can be configured to transfer memory on different triggers:
+  - Immediate: runs as soon as enabled
+  - VBlank: runs at start of vertical blanking period
+  - HBlank: runs at start of each horizontal blank (visible lines only)
+  - Special: channel-dependent (sound FIFO for ch1/ch2, video capture for ch3)
+
+Key registers per channel (see GBATEK "DMA Transfers"):
+  DMAx_SAD  (offset +0):  Source address (28/27 bits)
+  DMAx_DAD  (offset +4):  Destination address (28/27 bits)
+  DMAx_CNT_L (offset +8): Word count (14/16 bits)
+  DMAx_CNT_H (offset +10): Control (enable, timing, size, addr mode, IRQ, repeat)
+
+Sound FIFO DMA (channels 1 and 2):
+  When start timing = special AND destination = 0x040000A0 or 0x040000A4,
+  the hardware forces 32-bit transfers, count = 4 words, dest = fixed.
+  This ensures exactly 16 bytes (4 × 4) are pushed per refill — filling
+  half the 32-byte FIFO.  The DMA auto-repeats on each timer overflow
+  until the game disables it.
+"""
 
 cimport cython
 
@@ -7,10 +28,11 @@ from .constants import (
     IRQ_DMA0,
 )
 
+# DMA start timing values (from CNT_H bits 12-13)
 _TIMING_IMMEDIATE = 0
 _TIMING_VBLANK = 1
 _TIMING_HBLANK = 2
-_TIMING_SPECIAL = 3
+_TIMING_SPECIAL = 3  # Sound FIFO (ch1/2) or Video Capture (ch3)
 
 _TRIGGER_MAP = {
     'immediate': _TIMING_IMMEDIATE,
@@ -19,9 +41,11 @@ _TRIGGER_MAP = {
     'special': _TIMING_SPECIAL,
 }
 
+# IRQ flags for each DMA channel (DMA0 = bit 8, DMA1 = bit 9, etc.)
 _IRQ_FLAGS = [IRQ_DMA0, IRQ_DMA0 << 1, IRQ_DMA0 << 2, IRQ_DMA0 << 3]
 
-# Max word counts per channel (channels 0-2: 14-bit, channel 3: 16-bit)
+# Max word counts per channel: channels 0-2 have 14-bit count (max 0x4000),
+# channel 3 has 16-bit count (max 0x10000).  A count of 0 means max.
 _MAX_COUNTS = [0x4000, 0x4000, 0x4000, 0x10000]
 
 
@@ -136,8 +160,13 @@ cdef class DMA:
         dst = ch.internal_dad
         count = ch.internal_count
 
-        # Sound FIFO DMA: channels 1/2 with special timing to FIFO addresses
-        # Hardware forces 32-bit transfers, count=4, destination fixed
+        # Sound FIFO DMA: channels 1/2 with special timing to FIFO addresses.
+        # Per GBATEK: "Sound DMA" forces specific transfer parameters regardless
+        # of what the game programmed in CNT_H:
+        #   - Transfer size: always 32-bit (ignoring the 16/32 bit setting)
+        #   - Word count: always 4 (= 16 bytes = half the 32-byte FIFO)
+        #   - Destination increment: fixed (stays at FIFO register address)
+        # This ensures the FIFO gets exactly 16 bytes per refill event.
         is_sound_fifo = (
             (channel == 1 or channel == 2) and
             ((ctrl >> 12) & 3) == 3 and

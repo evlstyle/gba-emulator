@@ -3,12 +3,27 @@
  *
  * Translates gba/thumb.pyx to C. Implements all 19 Thumb instruction formats
  * for the ARM7TDMI CPU.
+ *
+ * Thumb is a compressed instruction set where each instruction is 16 bits.
+ * It accesses the same registers as ARM mode but most instructions can only
+ * use r0-r7 (the "low" registers). Format 5 (Hi-reg/BX) can access r8-r15.
+ *
+ * Thumb trades off flexibility (fewer addressing modes, always sets flags)
+ * for code density — important on GBA where ROM is accessed via a 16-bit bus
+ * (Thumb code fetches in 1 sequential access vs. 2 for ARM).
+ *
+ * The 19 formats are decoded by checking the high bits of the instruction.
+ * Each format function returns the cycle count for that instruction.
  */
 
 #include "gba_core.h"
 
 /* ====================================================================
  * Shift helpers — return result via pointer, carry via return value
+ *
+ * Same shift operations as ARM mode but with a different API signature
+ * (result via out-parameter instead of return value). This matches the
+ * Thumb ALU's usage pattern where shifts and arithmetic are combined.
  * ==================================================================== */
 
 static inline void shift_lsl(uint32_t val, int amount,
@@ -73,6 +88,10 @@ static inline void shift_ror(uint32_t val, int amount,
 
 /* ====================================================================
  * Arithmetic helpers
+ *
+ * Thumb ALU instructions always set all condition flags (N, Z, C, V).
+ * These helpers compute the result and all four flags in one pass.
+ * The carry_in parameter enables ADC/SBC operations.
  * ==================================================================== */
 
 static inline void add_with_carry(uint32_t a, uint32_t b, int carry_in,
@@ -93,6 +112,10 @@ static inline void sub_with_carry(uint32_t a, uint32_t b, int carry_in,
 
 /* ====================================================================
  * Condition code evaluator
+ *
+ * Same 16 conditions as ARM mode (used by Format 16: conditional branch).
+ * Thumb instructions don't have per-instruction condition codes — only
+ * conditional branches check conditions.
  * ==================================================================== */
 
 static inline int check_condition(uint32_t cpsr, uint32_t cond) {
@@ -123,6 +146,9 @@ static inline int check_condition(uint32_t cpsr, uint32_t cond) {
 
 /* ====================================================================
  * Convenience macros for flag setting
+ *
+ * Thumb instructions always update flags (no S-bit choice like ARM).
+ * These macros update only the relevant flags, preserving others.
  * ==================================================================== */
 
 #define SET_NZ(cpsr_var, res) do { \
@@ -148,6 +174,11 @@ static inline int check_condition(uint32_t cpsr, uint32_t cond) {
 
 /* ====================================================================
  * Format 1: Move shifted register (bits 15-13 = 000)
+ *
+ * LSL/LSR/ASR Rd, Rs, #Offset5
+ * Shifts Rs by a 5-bit immediate and stores in Rd. Always sets N, Z, C.
+ * Special case: LSL #0 is a simple MOV (carry = old C flag).
+ * LSR #0 and ASR #0 encode shift-by-32 (ARM7TDMI convention).
  * ==================================================================== */
 
 static int format1_shifted_register(GBACPU *cpu, uint16_t instruction) {
@@ -188,6 +219,10 @@ static int format1_shifted_register(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 2: Add/subtract (bits 15-11 = 00011)
+ *
+ * ADD/SUB Rd, Rs, Rn/Imm3
+ * Three-operand add/subtract with a 3-bit register or immediate source.
+ * Always sets all four flags (N, Z, C, V).
  * ==================================================================== */
 
 static int format2_add_sub(GBACPU *cpu, uint16_t instruction) {
@@ -216,6 +251,9 @@ static int format2_add_sub(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 3: Move/compare/add/subtract immediate (bits 15-13 = 001)
+ *
+ * MOV/CMP/ADD/SUB Rd, #Imm8
+ * Two-operand with 8-bit immediate. Very common for small constants.
  * ==================================================================== */
 
 static int format3_immediate(GBACPU *cpu, uint16_t instruction) {
@@ -259,6 +297,11 @@ static int format3_immediate(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 4: ALU operations (bits 15-10 = 010000)
+ *
+ * 16 register-register ALU operations: AND, EOR, LSL, LSR, ASR, ADC,
+ * SBC, ROR, TST, NEG, CMP, CMN, ORR, MUL, BIC, MVN.
+ * All operate on low registers (r0-r7), always update flags.
+ * Shift operations use Rs[7:0] as the shift amount (register-specified).
  * ==================================================================== */
 
 static int format4_alu(GBACPU *cpu, uint16_t instruction) {
@@ -383,6 +426,11 @@ static int format4_alu(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 5: Hi register operations / BX (bits 15-10 = 010001)
+ *
+ * ADD/CMP/MOV between any registers (r0-r15) and BX for mode switching.
+ * The H1/H2 bits extend the 3-bit register fields to access r8-r15.
+ * ADD and MOV to PC cause a branch (no flag update).
+ * BX Rm: branch to Rm, bit 0 selects Thumb(1) or ARM(0) mode.
  * ==================================================================== */
 
 static int format5_hi_reg_bx(GBACPU *cpu, uint16_t instruction) {
@@ -438,6 +486,11 @@ static int format5_hi_reg_bx(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 6: PC-relative load (bits 15-11 = 01001)
+ *
+ * LDR Rd, [PC, #Imm8*4]
+ * Loads a 32-bit word from a PC-relative address. The PC value used is
+ * (current instruction address + 4) with bit 1 forced to 0 (word-aligned).
+ * This is the primary mechanism for loading constants from literal pools.
  * ==================================================================== */
 
 static int format6_pc_relative_load(GBACPU *cpu, uint16_t instruction) {
@@ -459,6 +512,9 @@ static int format6_pc_relative_load(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 7: Load/store with register offset (bits 15-12=0101, bit 9=0)
+ *
+ * LDR/STR/LDRB/STRB Rd, [Rb, Ro]
+ * Address = Rb + Ro. Supports byte and word transfers.
  * ==================================================================== */
 
 static int format7_load_store_reg(GBACPU *cpu, uint16_t instruction) {
@@ -493,6 +549,10 @@ static int format7_load_store_reg(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 8: Load/store sign-extended (bits 15-12=0101, bit 9=1)
+ *
+ * STRH/LDSB/LDRH/LDSH Rd, [Rb, Ro]
+ * Halfword store, signed byte load, unsigned halfword load, signed halfword load.
+ * Signed loads extend the sign bit to fill the upper bits of the register.
  * ==================================================================== */
 
 static int format8_load_store_sign_ext(GBACPU *cpu, uint16_t instruction) {
@@ -529,6 +589,10 @@ static int format8_load_store_sign_ext(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 9: Load/store with immediate offset (bits 15-13 = 011)
+ *
+ * LDR/STR/LDRB/STRB Rd, [Rb, #Imm]
+ * Word offset = Imm5 * 4; byte offset = Imm5 * 1.
+ * Most common load/store format (accessing struct fields, local vars).
  * ==================================================================== */
 
 static int format9_load_store_imm(GBACPU *cpu, uint16_t instruction) {
@@ -567,6 +631,9 @@ static int format9_load_store_imm(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 10: Load/store halfword (bits 15-12 = 1000)
+ *
+ * LDRH/STRH Rd, [Rb, #Imm5*2]
+ * Halfword (16-bit) transfers with 5-bit offset scaled by 2.
  * ==================================================================== */
 
 static int format10_load_store_halfword(GBACPU *cpu, uint16_t instruction) {
@@ -586,6 +653,10 @@ static int format10_load_store_halfword(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 11: SP-relative load/store (bits 15-12 = 1001)
+ *
+ * LDR/STR Rd, [SP, #Imm8*4]
+ * Word load/store relative to the stack pointer. Used for accessing
+ * local variables on the stack frame.
  * ==================================================================== */
 
 static int format11_sp_relative(GBACPU *cpu, uint16_t instruction) {
@@ -610,6 +681,11 @@ static int format11_sp_relative(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 12: Load address (bits 15-12 = 1010)
+ *
+ * ADD Rd, PC/SP, #Imm8*4
+ * Generates a pointer: either PC-relative (for string/data literals)
+ * or SP-relative (for stack-allocated buffers).
+ * PC value used is word-aligned (bit 1 cleared).
  * ==================================================================== */
 
 static int format12_load_address(GBACPU *cpu, uint16_t instruction) {
@@ -629,6 +705,11 @@ static int format12_load_address(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 13: Add offset to stack pointer (bits 15-8 = 10110000)
+ *
+ * ADD/SUB SP, #Imm7*4
+ * Adjusts SP by a 7-bit unsigned immediate × 4 (range: 0-508 bytes).
+ * Sign bit (bit 7) selects add (0) or subtract (1).
+ * Used at function entry/exit for stack frame allocation.
  * ==================================================================== */
 
 static int format13_add_offset_sp(GBACPU *cpu, uint16_t instruction) {
@@ -646,6 +727,11 @@ static int format13_add_offset_sp(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 14: Push/pop registers (bits 15-12=1011, bits 11-9=x10)
+ *
+ * PUSH {Rlist, LR} / POP {Rlist, PC}
+ * Compact stack operations for function prologue/epilogue.
+ * POP with PC bit set causes a branch (function return).
+ * PUSH decrements SP first, POP increments SP after.
  * ==================================================================== */
 
 static int format14_push_pop(GBACPU *cpu, uint16_t instruction) {
@@ -694,6 +780,11 @@ static int format14_push_pop(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 15: Multiple load/store (bits 15-12 = 1100)
+ *
+ * LDMIA/STMIA Rb!, {Rlist}
+ * Block transfer with post-increment (IA) and mandatory writeback.
+ * Used for memcpy-like operations and structure copies.
+ * Only supports low registers (r0-r7) in the register list.
  * ==================================================================== */
 
 static int format15_multiple_load_store(GBACPU *cpu, uint16_t instruction) {
@@ -727,6 +818,11 @@ static int format15_multiple_load_store(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 16: Conditional branch (bits 15-12 = 1101)
+ *
+ * B{cond} label
+ * 8-bit signed offset × 2 (range: -256 to +254 bytes from PC).
+ * Uses the same 16 condition codes as ARM mode.
+ * Conditions 0xE (AL) and 0xF (SWI prefix) are excluded from this format.
  * ==================================================================== */
 
 static int format16_conditional_branch(GBACPU *cpu, uint16_t instruction) {
@@ -745,6 +841,10 @@ static int format16_conditional_branch(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 17: Software interrupt (bits 15-8 = 11011111)
+ *
+ * SWI #Imm8
+ * Same as ARM SWI but the comment field is in bits[7:0] (not [23:16]).
+ * Enters SVC mode, disables IRQs, switches to ARM, branches to 0x08.
  * ==================================================================== */
 
 static int format17_swi(GBACPU *cpu, uint16_t instruction) {
@@ -778,6 +878,9 @@ static int format17_swi(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 18: Unconditional branch (bits 15-11 = 11100)
+ *
+ * B label
+ * 11-bit signed offset × 2 (range: -2048 to +2046 bytes from PC).
  * ==================================================================== */
 
 static int format18_unconditional_branch(GBACPU *cpu, uint16_t instruction) {
@@ -792,6 +895,14 @@ static int format18_unconditional_branch(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Format 19: Long branch with link (bits 15-12 = 1111)
+ *
+ * Two-instruction sequence for BL (function call) with 22-bit range:
+ *   1st instruction (H=0): LR = PC + (sign_extend(offset11) << 12)
+ *   2nd instruction (H=1): temp = LR + (offset11 << 1);
+ *                           LR = (PC - 2) | 1;  // return addr (Thumb bit set)
+ *                           PC = temp;           // branch to target
+ *
+ * The two halves can be separated by interrupts — LR is the intermediate state.
  * ==================================================================== */
 
 static int format19_long_branch(GBACPU *cpu, uint16_t instruction) {
@@ -816,6 +927,12 @@ static int format19_long_branch(GBACPU *cpu, uint16_t instruction) {
 
 /* ====================================================================
  * Main Thumb decoder — public entry point
+ *
+ * Decodes the 16-bit instruction by checking bit patterns from most to
+ * least specific. The order is critical for correctness since some formats
+ * overlap in their high bits (e.g., Format 2 vs Format 1 both start with 000).
+ *
+ * Returns the cycle count consumed by the instruction.
  * ==================================================================== */
 
 int gba_execute_thumb(GBACPU *cpu, uint16_t instruction) {

@@ -1,5 +1,28 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""ARM7TDMI CPU core for the GBA emulator."""
+"""ARM7TDMI CPU core for the GBA emulator.
+
+This is the pure-Cython fallback CPU implementation.  The primary execution
+path uses the C core (CCPU in core_wrapper.pyx) for performance; this module
+is retained for testing, debugging, and as a reference implementation.
+
+The ARM7TDMI is a 32-bit RISC processor with two instruction sets:
+  - ARM: 32-bit fixed-width instructions, conditional execution
+  - Thumb: 16-bit compressed instructions, subset of ARM functionality
+
+Register file: 16 general-purpose 32-bit registers (r0-r15)
+  - r13 = SP (stack pointer, banked per mode)
+  - r14 = LR (link register, banked per mode)
+  - r15 = PC (program counter; reads as PC+8 in ARM, PC+4 in Thumb)
+
+Processor modes (5-bit field in CPSR bits 0-4):
+  USR (0x10), FIQ (0x11), IRQ (0x12), SVC (0x13),
+  ABT (0x17), UND (0x1B), SYS (0x1F)
+
+Each privileged mode has banked SP/LR and an SPSR.  FIQ additionally banks
+r8-r12 for fast interrupt handling.
+
+Reference: ARM Architecture Reference Manual (ARM DDI 0100I), Chapter A2-A4.
+"""
 
 cimport cython
 
@@ -376,7 +399,18 @@ cdef class CPU:
     # ─── Main step ───────────────────────────────────────────────────────
 
     cpdef step(self):
-        """Fetch, decode, and execute one instruction. Returns cycles consumed."""
+        """Fetch, decode, and execute one instruction. Returns cycles consumed.
+
+        Pipeline emulation (simplified):
+          ARM mode:  PC points to current + 8 (two instructions ahead)
+                     After execute, if PC unchanged, advance by 4 (one word)
+          Thumb mode: PC points to current + 4 (two instructions ahead)
+                     After execute, if PC unchanged, advance by 2 (one halfword)
+
+        The pre-increment of PC before execution simulates the pipeline offset
+        that ARM instructions see when reading r15.  If the instruction doesn't
+        branch (PC unchanged), we step back to the natural next instruction.
+        """
         cdef unsigned int pc, instruction, cpsr
         cdef int cycles
 

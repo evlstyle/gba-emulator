@@ -4,6 +4,18 @@
 Instead of requiring a real BIOS dump, this module implements the most common
 BIOS functions in Cython. The CPU's SWI handler calls into here.
 
+The GBA BIOS provides ~40 system calls accessible via the SWI instruction.
+Games use these for math (Div, Sqrt, ArcTan2), memory operations (CpuSet,
+CpuFastSet), decompression (LZ77, Huffman, RLE), affine calculations
+(ObjAffineSet, BgAffineSet), and system control (SoftReset, Halt, IntrWait).
+
+SWI calling convention:
+  - Parameters passed in r0-r3
+  - Results returned in r0-r3
+  - The SWI number is in the instruction's immediate field:
+    ARM:   SWI #0xXX0000  → comment = bits 23-16
+    Thumb: SWI #0xXX      → comment = bits 7-0
+
 Reference: https://problemkaputt.de/gbatek.htm#biosfunctions
 """
 
@@ -361,7 +373,18 @@ cdef void _swi_lz77_uncomp_vram(object cpu):
 
 
 cdef void _lz77_decompress(object cpu, bint use_16bit):
-    """Shared LZ77 decompression logic."""
+    """Shared LZ77 decompression logic.
+
+    LZ77 format (GBATEK "BIOS Decompression Functions"):
+      Header (4 bytes): type/size — bits 4-7 = type (1=LZ77), bits 8-31 = decompressed size
+      Data stream: flag bytes followed by 8 blocks each.
+        Flag bit = 0: copy 1 literal byte
+        Flag bit = 1: compressed reference (2 bytes) — length(4b) + offset(12b)
+          length = upper nibble + 3 (range 3-18)
+          offset = lower nibble:byte2 + 1 (backward reference distance)
+
+    use_16bit: VRAM requires 16-bit writes (WRAM can use 8-bit)
+    """
     cdef unsigned int src, dst, header, decompressed_size
     cdef unsigned int flags, b1, b2, length, offset_val, val
     cdef int bit

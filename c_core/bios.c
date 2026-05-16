@@ -3,6 +3,30 @@
  *
  * High-level emulation of GBA BIOS functions. Translates logic from
  * gba/bios.pyx.
+ *
+ * The real GBA BIOS is a 16KB ROM at 0x00000000 containing firmware routines
+ * callable via the SWI instruction. Since distributing the BIOS ROM is
+ * illegal, this file provides high-level reimplementations of the most
+ * commonly used BIOS functions.
+ *
+ * Supported SWI calls:
+ *   0x00 SoftReset        — Reset CPU state, jump to ROM entry
+ *   0x01 RegisterRamReset — Clear selected memory regions
+ *   0x02 Halt             — Low-power halt until interrupt
+ *   0x04 IntrWait         — Wait for specific interrupt(s)
+ *   0x05 VBlankIntrWait   — Wait for VBlank interrupt
+ *   0x06 Div              — Signed integer division (num/den → quot, rem, |quot|)
+ *   0x07 DivArm           — Same as Div with swapped arguments
+ *   0x08 Sqrt             — Integer square root
+ *   0x09 ArcTan           — Fixed-point arctangent
+ *   0x0A ArcTan2          — Fixed-point atan2(y, x)
+ *   0x0B CpuSet           — Memory copy/fill (16-bit or 32-bit)
+ *   0x0C CpuFastSet       — Fast memory copy/fill (32-bit, 8-word aligned)
+ *   0x0F ObjAffineSet     — Compute rotation/scaling matrix for sprites/BGs
+ *   0x11 LZ77UnCompWram   — LZ77 decompression (8-bit writes)
+ *   0x12 LZ77UnCompVram   — LZ77 decompression (16-bit writes, for VRAM)
+ *
+ * See GBATEK "BIOS Functions" for register conventions and full details.
  */
 
 #include "gba_core.h"
@@ -34,6 +58,13 @@ static void lz77_decompress(GBACPU *cpu, int use_16bit);
 
 /* ====================================================================
  * Main SWI dispatch
+ *
+ * Called from arm.c/thumb.c SWI handlers after entering SVC mode.
+ * The swi_num is the BIOS function number (bits[23:16] of ARM SWI
+ * instruction, or bits[7:0] of Thumb SWI instruction).
+ *
+ * After dispatching, we emulate the SVC→caller return: restore CPSR
+ * from SPSR_svc, switch back to the caller's mode, and set PC=LR.
  * ==================================================================== */
 
 void gba_hle_swi(GBACPU *cpu, int swi_num) {
@@ -75,6 +106,10 @@ void gba_hle_swi(GBACPU *cpu, int swi_num) {
 
 /* ====================================================================
  * SWI #0x00 — SoftReset
+ *
+ * Resets CPU registers and jumps to the ROM entry point.
+ * Unlike a hardware reset, this doesn't clear RAM — games use it
+ * for "return to title screen" functionality.
  * ==================================================================== */
 
 static void swi_soft_reset(GBACPU *cpu) {
@@ -89,6 +124,14 @@ static void swi_soft_reset(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x01 — RegisterRamReset
+ *
+ * Selectively clears memory regions based on the bitmask in R0:
+ *   bit 0: Clear EWRAM (256KB)
+ *   bit 1: Clear IWRAM (excluding top 0x200 bytes reserved for stacks)
+ *   bit 2: Clear Palette RAM
+ *   bit 3: Clear VRAM
+ *   bit 4: Clear OAM
+ * The real BIOS also resets IO registers (bits 5-7) — not emulated here.
  * ==================================================================== */
 
 static void swi_register_ram_reset(GBACPU *cpu) {
@@ -112,6 +155,10 @@ static void swi_halt(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x04 — IntrWait
+ *
+ * R0 = discard flag (ignored in this HLE), R1 = interrupt mask to wait for.
+ * Enables the requested interrupts in IE and halts the CPU.
+ * The CPU resumes when a matching interrupt fires (checked by the step loop).
  * ==================================================================== */
 
 static void swi_intr_wait(GBACPU *cpu) {
@@ -127,6 +174,10 @@ static void swi_intr_wait(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x05 — VBlankIntrWait
+ *
+ * Convenience wrapper: equivalent to IntrWait(1, 0x0001).
+ * VBlank IRQ is bit 0 of IE/IF. Most common synchronization method
+ * for games running at 60fps (one frame per VBlank).
  * ==================================================================== */
 
 static void swi_vblank_intr_wait(GBACPU *cpu) {
@@ -141,6 +192,10 @@ static void swi_vblank_intr_wait(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x06 — Div
+ *
+ * Signed division: R0=numerator, R1=denominator.
+ * Returns: R0=quotient, R1=remainder, R3=abs(quotient).
+ * Division by zero is left undefined (we just return without modifying).
  * ==================================================================== */
 
 static void swi_div(GBACPU *cpu) {
@@ -161,6 +216,9 @@ static void swi_div(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x07 — DivArm
+ *
+ * Same as Div but with arguments swapped: R0=denominator, R1=numerator.
+ * ARM convention (as opposed to the Thumb-friendly SWI 0x06 ordering).
  * ==================================================================== */
 
 static void swi_div_arm(GBACPU *cpu) {
@@ -181,6 +239,10 @@ static void swi_sqrt(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x09 — ArcTan
+ *
+ * Fixed-point arctangent. Input R0 = tan value in 1.14 fixed-point.
+ * Output R0 = angle in range [-0x4000, +0x4000] (representing [-π/2, +π/2]).
+ * The divisor 16384.0 converts from the 1.14 format to floating-point.
  * ==================================================================== */
 
 static void swi_arctan(GBACPU *cpu) {
@@ -192,6 +254,11 @@ static void swi_arctan(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x0A — ArcTan2
+ *
+ * Fixed-point atan2(y, x). Inputs: R0=x, R1=y (signed 16-bit).
+ * Output R0 = angle in [0, 0xFFFF] representing [0, 2π).
+ * The scale 0x8000/π maps radians to the GBA's rotation unit system
+ * where 0x10000 = full circle (used by ObjAffineSet and BG rotation).
  * ==================================================================== */
 
 static void swi_arctan2(GBACPU *cpu) {
@@ -212,6 +279,15 @@ static void swi_arctan2(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x0B — CpuSet
+ *
+ * General-purpose memory copy/fill.
+ *   R0 = source address
+ *   R1 = destination address
+ *   R2 = control: bits[20:0] = count, bit 24 = 32-bit mode, bit 26 = fill mode
+ *
+ * In fill mode, reads one value from src and writes it repeatedly.
+ * In copy mode, reads sequentially from src and writes to dst.
+ * Count is in units of the transfer size (halfwords or words).
  * ==================================================================== */
 
 static void swi_cpu_set(GBACPU *cpu) {
@@ -251,6 +327,12 @@ static void swi_cpu_set(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x0C — CpuFastSet
+ *
+ * Fast 32-bit memory copy/fill (like CpuSet but always 32-bit and
+ * rounds count up to a multiple of 8 words for burst transfer efficiency).
+ *   R0 = source, R1 = dest, R2 = control (bit 24 = fill, bits[20:0] = count)
+ *
+ * The real BIOS uses LDMIA/STMIA with 8 registers for maximum throughput.
  * ==================================================================== */
 
 static void swi_cpu_fast_set(GBACPU *cpu) {
@@ -279,6 +361,21 @@ static void swi_cpu_fast_set(GBACPU *cpu) {
 
 /* ====================================================================
  * SWI #0x0F — ObjAffineSet
+ *
+ * Computes 2D affine transformation matrices for sprite/BG rotation+scaling.
+ *   R0 = source: array of {sx(1.8.8), sy(1.8.8), angle(16-bit)} structs (8 bytes each)
+ *   R1 = destination: where to write the PA/PB/PC/PD matrix entries
+ *   R2 = number of matrices to compute
+ *   R3 = offset between consecutive destination entries (2 for OBJ affine in OAM,
+ *         8 for standalone BG affine params)
+ *
+ * The affine matrix is:
+ *   PA = cos(θ) * sx    PB = -sin(θ) * sx
+ *   PC = sin(θ) * sy    PD =  cos(θ) * sy
+ *
+ * Angle uses the GBA convention: 0x10000 = full rotation (360°).
+ * Scale values are 8.8 fixed-point (256 = 1.0x).
+ * Output matrix entries are also 8.8 fixed-point.
  * ==================================================================== */
 
 static void swi_obj_affine_set(GBACPU *cpu) {
@@ -320,6 +417,20 @@ static void swi_obj_affine_set(GBACPU *cpu) {
 
 /* ====================================================================
  * LZ77 decompression (SWI #0x11 / #0x12)
+ *
+ * Decompresses LZ77-encoded data (Nintendo's variant, not standard LZSS).
+ * Header word at src: bits[7:4]=compression type (must be 1=LZ77),
+ *                     bits[31:8]=decompressed size.
+ *
+ * Data format: flag byte followed by 8 blocks. For each bit in the flag byte:
+ *   bit=0: literal byte (copy directly)
+ *   bit=1: compressed reference (2 bytes: 4-bit length + 12-bit distance back)
+ *           length = (byte1 >> 4) + 3 (range: 3-18)
+ *           distance = ((byte1 & 0xF) << 8) | byte2 + 1 (range: 1-4096)
+ *
+ * SWI 0x11 (LZ77UnCompWram): writes decompressed data byte-by-byte (safe for WRAM)
+ * SWI 0x12 (LZ77UnCompVram): writes in 16-bit units (required for VRAM which
+ *   doesn't support 8-bit writes on GBA)
  * ==================================================================== */
 
 static void lz77_decompress(GBACPU *cpu, int use_16bit) {

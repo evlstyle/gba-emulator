@@ -1,10 +1,28 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""GBA timer system — 4 cascadable 16-bit timers."""
+"""GBA timer system — 4 cascadable 16-bit timers.
+
+The GBA has 4 hardware timers (TM0-TM3).  Each timer is a 16-bit up-counter
+that overflows from 0xFFFF → reload value and optionally fires an IRQ.
+
+Key features (see GBATEK "GBA Timers"):
+  - Prescaler: divides the 16.78 MHz clock by 1/64/256/1024
+  - Cascade: when enabled, timer only increments on previous timer's overflow
+  - IRQ: optional interrupt on overflow
+  - APU binding: Timer 0/1 overflows drive Direct Sound FIFO sample consumption
+
+Deferred APU dispatch (_pending_apu_t0/_pending_apu_t1):
+  Timer overflow handling is done in a cdef chain (_tick_timer → _handle_overflow
+  → _cascade_tick).  Calling apu.on_timer_overflow() from within this chain
+  would require cpdef (Python dispatch), which breaks the cdef-only fast path.
+  Instead, we accumulate overflow counts in _pending_apu_t0/t1 during the cdef
+  chain, then dispatch them to the APU at the end of tick() where cpdef is safe.
+"""
 
 cimport cython
 
 from .constants import IRQ_TIMER0, TIMER_PRESCALERS
 
+# IRQ flag bits for each timer (Timer0 = bit 3 of IF, Timer1 = bit 4, etc.)
 _IRQ_FLAGS = [
     IRQ_TIMER0,
     IRQ_TIMER0 << 1,
@@ -24,11 +42,20 @@ cdef class _Timer:
 
 
 cdef class Timers:
-    """Manages the four GBA hardware timers."""
+    """Manages the four GBA hardware timers.
+
+    Each timer has:
+      - counter: current 16-bit value (counts up)
+      - reload: value loaded into counter on overflow or enable 0→1
+      - control: prescaler (bits 0-1), cascade (bit 2), IRQ (bit 6), enable (bit 7)
+      - prescaler_counter: sub-tick accumulator for fractional prescaler division
+    """
     cdef public list timers
-    cdef public object io
-    cdef public object apu
-    # Pending APU overflows (accumulated during cdef chain, dispatched from tick)
+    cdef public object io   # CMemory or IoRegisters — for writing counter back and IRQs
+    cdef public object apu  # APU — receives overflow notifications for sound playback
+    # Pending APU overflows — accumulated during the cdef tick chain and
+    # dispatched at the end of tick().  This avoids calling cpdef methods
+    # (apu.on_timer_overflow) from within a pure cdef call chain.
     cdef int _pending_apu_t0
     cdef int _pending_apu_t1
 
@@ -79,7 +106,13 @@ cdef class Timers:
     # -- Tick ------------------------------------------------------------------
 
     cpdef tick(self, int cycles):
-        """Advance all non-cascade timers by *cycles* CPU cycles."""
+        """Advance all non-cascade timers by *cycles* CPU cycles.
+
+        Cascade timers are not driven by the system clock directly — they only
+        increment when the previous timer overflows (handled by _cascade_tick).
+        After ticking all timers, we dispatch any accumulated APU overflow
+        counts.  This two-phase approach keeps the inner loop in pure cdef.
+        """
         cdef int tid
 
         for tid in range(4):
@@ -89,7 +122,8 @@ cdef class Timers:
                 continue  # cascade timers only tick on previous overflow
             self._tick_timer(tid, cycles)
 
-        # Dispatch accumulated APU overflows (outside cdef chain)
+        # Dispatch accumulated APU overflows (outside cdef chain so we can
+        # call the cpdef on_timer_overflow method safely)
         if self.apu is not None:
             if self._pending_apu_t0 > 0:
                 self.apu.on_timer_overflow(0, self._pending_apu_t0)
@@ -126,7 +160,13 @@ cdef class Timers:
             self.io.io_write_raw16(0x100 + timer_id * 4, tm.counter & 0xFFFF)
 
     cdef int _handle_overflow(self, int timer_id, unsigned int raw_value):
-        """Process overflows, returns the number of overflow events."""
+        """Process overflows, returns the number of overflow events.
+
+        When counter exceeds 0xFFFF, it wraps: counter = reload + (excess % range).
+        Multiple overflows can occur in a single tick if the prescaler yields
+        many ticks at once (e.g., very low reload values like 0xFFFF give
+        range=1, meaning every tick is an overflow).
+        """
         cdef unsigned int reload, range_size, excess
         cdef int overflows
 
@@ -143,7 +183,8 @@ cdef class Timers:
         if self._irq_enabled(timer_id) and self.io is not None:
             self.io.request_interrupt(_IRQ_FLAGS[timer_id])
 
-        # Accumulate APU overflows (dispatched from tick to avoid cdef issues)
+        # Accumulate APU overflows for deferred dispatch.
+        # Only timers 0 and 1 can drive Direct Sound (per SOUNDCNT_H bits 10/14).
         if timer_id == 0:
             self._pending_apu_t0 += overflows
         elif timer_id == 1:

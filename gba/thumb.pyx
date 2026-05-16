@@ -1,5 +1,25 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""Thumb (16-bit) instruction decoder/executor for GBA ARM7TDMI emulator."""
+"""Thumb (16-bit) instruction decoder/executor for GBA ARM7TDMI emulator.
+
+The Thumb instruction set is a compressed subset of ARM — each 16-bit Thumb
+instruction maps to a 32-bit ARM equivalent.  Thumb provides higher code density
+at the cost of reduced functionality (only r0-r7 directly accessible for most
+instructions, no conditional execution except branches).
+
+The GBA uses Thumb extensively because the 16-bit Game Pak bus means Thumb
+code fetches are 1 cycle vs 2 cycles for ARM code (sequential access).
+
+Thumb instructions are organized into 19 "formats" (ARM7TDMI reference manual):
+  Format 1:  Move shifted register
+  Format 2:  Add/subtract
+  Format 3:  Move/compare/add/subtract immediate
+  Format 4:  ALU operations (16 opcodes)
+  Format 5:  Hi register operations / BX
+  ...
+  Format 19: Long branch with link (two-instruction sequence)
+
+This module is used by the pure-Cython CPU fallback (cpu.pyx).
+"""
 
 cimport cython
 from gba.cpu cimport CPU
@@ -66,6 +86,9 @@ cdef inline tuple _ror(unsigned int val, int amount):
 cdef inline tuple _add_with_carry(unsigned int a, unsigned int b, int carry=0):
     """
     Perform addition with carry and return (result, carry_out, overflow).
+    Used by ADD, ADC, CMN instructions.
+    Overflow is set when signed result differs from mathematical result
+    (both operands same sign, but result has opposite sign).
     """
     cdef unsigned long long result_full
     cdef unsigned int result
@@ -82,6 +105,9 @@ cdef inline tuple _add_with_carry(unsigned int a, unsigned int b, int carry=0):
 cdef inline tuple _sub_with_carry(unsigned int a, unsigned int b, int carry=1):
     """
     Perform subtraction with carry (borrow) and return (result, carry_out, overflow).
+    Used by SUB, SBC, CMP, NEG instructions.
+    ARM convention: carry=1 means no borrow, carry=0 means borrow occurred.
+    Overflow is set when operands have different signs and result sign differs from a.
     """
     cdef long long result_full
     cdef unsigned int result
@@ -731,6 +757,9 @@ cdef int _format19_long_branch(CPU cpu, unsigned int instruction):
 def execute_thumb(CPU cpu, unsigned int instruction):
     """
     Decode and execute a 16-bit Thumb instruction.
+
+    The decoder checks from most specific bit patterns to least specific to
+    avoid ambiguity.  This mirrors the hardware's priority encoder behavior.
 
     Args:
         cpu: The CPU instance

@@ -1,5 +1,18 @@
 # cython: boundscheck=False, wraparound=False, cdivision=True
-"""ARM (32-bit) instruction decoder/executor for GBA ARM7TDMI emulator."""
+"""ARM (32-bit) instruction decoder/executor for GBA ARM7TDMI emulator.
+
+Implements the full ARM instruction set as used by the GBA (ARMv4T subset).
+Each instruction is conditionally executed based on the top 4 bits (condition
+code field, bits 31-28).  The decoder uses bit-pattern matching to classify
+instructions into categories: data processing, multiply, single/block transfer,
+branch, SWI, swap, MSR/MRS, and halfword transfers.
+
+Instruction encoding reference: ARM Architecture Reference Manual, Chapter A3.
+Condition codes: EQ, NE, CS, CC, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE, AL.
+
+This module is used by the pure-Cython CPU fallback (cpu.pyx).  The C core
+has its own ARM decoder for the primary execution path.
+"""
 
 cimport cython
 from gba.cpu cimport CPU
@@ -96,6 +109,12 @@ cdef tuple _decode_operand2(CPU cpu, unsigned int instruction):
     """
     Decode operand2 for data processing instructions.
     Returns (value, shifter_carry_out).
+
+    ARM data processing instructions encode their second operand in one of
+    two forms (selected by bit 25):
+      - Immediate: 8-bit value rotated right by 2×(bits 8-11)
+      - Register: Rm shifted by a 5-bit immediate or Rs (register-specified)
+    The shifter carry output affects the C flag when S=1 for logical ops.
     """
     cdef unsigned int is_immediate, imm, rotate, rm, shift_type, shift_amount
     cdef unsigned int is_register_shift, rs, value, result, carry
@@ -703,6 +722,11 @@ cdef int _do_mrs(CPU cpu, unsigned int instruction):
 def execute_arm(CPU cpu, unsigned int instruction):
     """
     Decode and execute a 32-bit ARM instruction.
+
+    Decoding order is chosen to match hardware priority and frequency:
+    BX and MSR/MRS are checked first (specific bit patterns that overlap
+    with data processing), then SWI, branch, block transfer, single transfer,
+    swap, multiply, halfword transfer, and finally data processing (catch-all).
 
     Args:
         cpu: The CPU object
