@@ -14,7 +14,9 @@ from gba.emulator import Emulator
 SCREEN_WIDTH: int = 240
 SCREEN_HEIGHT: int = 160
 AUDIO_SAMPLE_RATE: int = 32768
-AUDIO_BUFFER_SIZE: int = 1024
+AUDIO_BUFFER_SIZE: int = 2048
+# Accumulate ~4 frames of audio before submitting to mixer (~67ms chunks)
+AUDIO_CHUNK_BYTES: int = 4 * 549 * 4  # 4 frames × 549 samples × 4 bytes(stereo int16)
 
 
 def main() -> None:
@@ -55,6 +57,7 @@ def main() -> None:
                 audio_enabled = False
             else:
                 audio_channel = pygame.mixer.Channel(0)
+                audio_accum = bytearray()
         except Exception:
             audio_enabled = False
 
@@ -88,21 +91,28 @@ def main() -> None:
         except Exception as exc:
             print(f"Emulation error: {exc}")
             traceback.print_exc()
-            # Don't immediately exit — show last framebuffer so user sees state
             pass
 
         # ---- Push audio samples ----
         if audio_enabled:
             try:
                 sample_data = emu.apu.flush_samples()
-                if sample_data and len(sample_data) >= 4:
-                    snd = pygame.mixer.Sound(buffer=sample_data)
-                    # Only play/queue if channel is free — never block
+                if sample_data:
+                    audio_accum.extend(sample_data)
+
+                # Submit chunks when we have enough accumulated audio
+                while len(audio_accum) >= AUDIO_CHUNK_BYTES:
+                    chunk = bytes(audio_accum[:AUDIO_CHUNK_BYTES])
+                    del audio_accum[:AUDIO_CHUNK_BYTES]
+                    snd = pygame.mixer.Sound(buffer=chunk)
                     if not audio_channel.get_busy():
                         audio_channel.play(snd)
                     elif audio_channel.get_queue() is None:
                         audio_channel.queue(snd)
-                    # else: drop this frame's audio to avoid blocking
+                    else:
+                        # Pipeline full — drop oldest accumulated data to stay near real-time
+                        audio_accum.clear()
+                        break
             except Exception:
                 pass  # Don't let audio errors break emulation
 
