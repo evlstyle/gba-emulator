@@ -63,6 +63,9 @@ cdef class CMemory:
     cdef GBAMemory _mem
     cdef public object dma
     cdef public object timers
+    cdef public object apu
+    cdef unsigned int _fifo_a_pending
+    cdef unsigned int _fifo_b_pending
 
     cpdef load_rom(self, bytes data)
     cpdef load_bios(self, bytes data)

@@ -13,6 +13,8 @@ from gba.emulator import Emulator
 
 SCREEN_WIDTH: int = 240
 SCREEN_HEIGHT: int = 160
+AUDIO_SAMPLE_RATE: int = 32768
+AUDIO_BUFFER_SIZE: int = 512
 
 
 def main() -> None:
@@ -22,7 +24,21 @@ def main() -> None:
     parser.add_argument("--scale", type=int, default=3,
                         help="Display scale factor (default: 3)")
     parser.add_argument("--fps", action="store_true", help="Show FPS counter")
+    parser.add_argument("--no-audio", action="store_true", help="Disable audio")
     args = parser.parse_args()
+
+    # --- Audio setup (before pygame.init) ---
+    audio_enabled = not args.no_audio
+    if audio_enabled:
+        try:
+            pygame.mixer.pre_init(
+                frequency=AUDIO_SAMPLE_RATE,
+                size=-16,      # signed 16-bit
+                channels=2,    # stereo
+                buffer=AUDIO_BUFFER_SIZE,
+            )
+        except Exception:
+            audio_enabled = False
 
     # --- Pygame setup ---
     pygame.init()
@@ -30,6 +46,17 @@ def main() -> None:
     screen = pygame.display.set_mode((SCREEN_WIDTH * scale, SCREEN_HEIGHT * scale))
     pygame.display.set_caption("PyGBA Emulator")
     clock = pygame.time.Clock()
+
+    # Verify audio actually initialized
+    if audio_enabled:
+        try:
+            mixer_info = pygame.mixer.get_init()
+            if mixer_info is None:
+                audio_enabled = False
+            else:
+                audio_channel = pygame.mixer.Channel(0)
+        except Exception:
+            audio_enabled = False
 
     # --- Emulator setup ---
     emu = Emulator()
@@ -63,6 +90,19 @@ def main() -> None:
             traceback.print_exc()
             # Don't immediately exit — show last framebuffer so user sees state
             pass
+
+        # ---- Push audio samples ----
+        if audio_enabled:
+            try:
+                sample_data = emu.apu.flush_samples()
+                if sample_data and len(sample_data) >= 4:
+                    snd = pygame.mixer.Sound(buffer=sample_data)
+                    if not audio_channel.get_busy():
+                        audio_channel.play(snd)
+                    else:
+                        audio_channel.queue(snd)
+            except Exception:
+                pass  # Don't let audio errors break emulation
 
         # ---- Render framebuffer ----
         framebuffer = emu.get_framebuffer()

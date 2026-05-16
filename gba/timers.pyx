@@ -27,10 +27,17 @@ cdef class Timers:
     """Manages the four GBA hardware timers."""
     cdef public list timers
     cdef public object io
+    cdef public object apu
+    # Pending APU overflows (accumulated during cdef chain, dispatched from tick)
+    cdef int _pending_apu_t0
+    cdef int _pending_apu_t1
 
     def __init__(self):
         self.timers = [_Timer() for _ in range(4)]
         self.io = None
+        self.apu = None
+        self._pending_apu_t0 = 0
+        self._pending_apu_t1 = 0
 
     # -- Query helpers ---------------------------------------------------------
 
@@ -82,6 +89,15 @@ cdef class Timers:
                 continue  # cascade timers only tick on previous overflow
             self._tick_timer(tid, cycles)
 
+        # Dispatch accumulated APU overflows (outside cdef chain)
+        if self.apu is not None:
+            if self._pending_apu_t0 > 0:
+                self.apu.on_timer_overflow(0, self._pending_apu_t0)
+                self._pending_apu_t0 = 0
+            if self._pending_apu_t1 > 0:
+                self.apu.on_timer_overflow(1, self._pending_apu_t1)
+                self._pending_apu_t1 = 0
+
     cdef void _tick_timer(self, int timer_id, int cycles):
         cdef unsigned int prescaler, ticks, new_val
         cdef int overflows
@@ -126,6 +142,12 @@ cdef class Timers:
 
         if self._irq_enabled(timer_id) and self.io is not None:
             self.io.request_interrupt(_IRQ_FLAGS[timer_id])
+
+        # Accumulate APU overflows (dispatched from tick to avoid cdef issues)
+        if timer_id == 0:
+            self._pending_apu_t0 += overflows
+        elif timer_id == 1:
+            self._pending_apu_t1 += overflows
 
         return overflows
 

@@ -106,6 +106,25 @@ static void io_do_write16(GBAMemory *mem, uint32_t off, uint16_t val) {
         return;
     }
 
+    /* Sound FIFO registers: 0x0A0-0x0A3 (FIFO_A), 0x0A4-0x0A7 (FIFO_B) */
+    if (off >= 0x0A0 && off < 0x0A8) {
+        /* Don't write to IO memory — FIFOs are write-only push buffers */
+        if (mem->io_write_cb) {
+            mem->io_write_cb(off, val, 0, 16, mem->io_write_ctx);
+        }
+        return;
+    }
+
+    /* SOUNDCNT_H (0x082): notify callback for FIFO reset bits */
+    if (off == 0x082) {
+        old_val = io_read16(mem, off);
+        io_write16_raw(mem, off, val & 0x770F);  /* mask out reset bits (11,15) */
+        if (mem->io_write_cb) {
+            mem->io_write_cb(off, val, old_val, 16, mem->io_write_ctx);
+        }
+        return;
+    }
+
     /* Default: just write */
     io_write16_raw(mem, off, val);
 }

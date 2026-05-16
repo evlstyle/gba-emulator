@@ -9,6 +9,7 @@ from gba.ppu import PPU
 from gba.dma import DMA
 from gba.timers import Timers
 from gba.input import Input
+from gba.apu import APU
 
 # Offset of KEYINPUT inside the I/O register block
 _KEYINPUT_OFFSET: int = 0x130
@@ -27,16 +28,23 @@ class Emulator:
         self.dma = DMA()
         self.timers = Timers()
         self.input = Input()
+        self.apu = APU()
 
         # Wire DMA/Timers into CMemory's IO callback
         self.memory.dma = self.dma
         self.memory.timers = self.timers
+        self.memory.apu = self.apu
 
         # DMA needs memory access for transfers and IO for IRQs
         self.dma.memory = self.memory
         self.dma.io = self.memory  # CMemory has request_interrupt()
         self.ppu.dma = self.dma
         self.timers.io = self.memory  # CMemory has request_interrupt()
+        self.timers.apu = self.apu
+
+        # APU needs memory for reading sound control registers
+        self.apu.memory = self.memory
+        self.apu.dma = self.dma
 
         # Frame skip: 0 = no skip, N = render every Nth frame
         self.frame_skip = 0
@@ -75,6 +83,7 @@ class Emulator:
         ppu = self.ppu
         input_dev = self.input
         memory = self.memory
+        apu = self.apu
 
         # Write input once per frame (rarely changes mid-frame)
         memory.write16(0x04000130, input_dev.keyinput)
@@ -86,8 +95,9 @@ class Emulator:
             # Batch CPU execution for one scanline
             cycles = cpu.run(cdef_scanline_cycles)
 
-            # Tick timers and PPU for the batch
+            # Tick timers, APU, and PPU for the batch
             timers.tick(cycles)
+            apu.tick(cycles)
             if ppu.tick(cycles):
                 break  # frame complete
 

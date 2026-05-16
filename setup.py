@@ -30,6 +30,7 @@ _CYTHON_MODULES = [
     "gba.dma",
     "gba.timers",
     "gba.ppu",
+    "gba.apu",
 ]
 
 ext = ".pyx" if USE_CYTHON else ".c"

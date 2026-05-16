@@ -86,6 +86,9 @@ cdef class CMemory:
         self._mem.io_write_ctx = <void*>self
         self.dma = None
         self.timers = None
+        self.apu = None
+        self._fifo_a_pending = 0
+        self._fifo_b_pending = 0
 
     def __dealloc__(self):
         gba_mem_free(&self._mem)
@@ -190,6 +193,30 @@ cdef class CMemory:
             elif diff % 4 == 0: # TMxCNT_L (reload)
                 timer_id = diff // 4
                 self.timers.write_reload(timer_id, val & 0xFFFF)
+            return
+
+        # Sound FIFO writes: 0x0A0-0x0A3 (FIFO_A) and 0x0A4-0x0A7 (FIFO_B)
+        # C layer splits 32-bit writes into two 16-bit writes (low half, high half)
+        # We accumulate them into a 32-bit value before pushing to FIFO
+        if offset == 0x0A0 and self.apu is not None and width >= 16:
+            self._fifo_a_pending = val & 0xFFFF
+            return
+        if offset == 0x0A2 and self.apu is not None and width >= 16:
+            self.apu.write_fifo_a(self._fifo_a_pending | ((val & 0xFFFF) << 16))
+            return
+        if offset == 0x0A4 and self.apu is not None and width >= 16:
+            self._fifo_b_pending = val & 0xFFFF
+            return
+        if offset == 0x0A6 and self.apu is not None and width >= 16:
+            self.apu.write_fifo_b(self._fifo_b_pending | ((val & 0xFFFF) << 16))
+            return
+
+        # SOUNDCNT_H (0x082): check FIFO reset bits
+        if offset == 0x082 and self.apu is not None:
+            if val & (1 << 11):
+                self.apu.reset_fifo_a()
+            if val & (1 << 15):
+                self.apu.reset_fifo_b()
 
 
 # ===================================================================

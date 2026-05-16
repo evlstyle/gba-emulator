@@ -116,7 +116,7 @@ cdef class DMA:
         cdef unsigned int ctrl, unit_size, dest_mode, src_mode
         cdef unsigned int src, dst, count, val
         cdef int src_step, dst_step
-        cdef bint word32, repeat, irq
+        cdef bint word32, repeat, irq, is_sound_fifo
         cdef unsigned int cnt_h_offset
 
         if self.memory is None:
@@ -135,6 +135,19 @@ cdef class DMA:
         src = ch.internal_sad
         dst = ch.internal_dad
         count = ch.internal_count
+
+        # Sound FIFO DMA: channels 1/2 with special timing to FIFO addresses
+        # Hardware forces 32-bit transfers, count=4, destination fixed
+        is_sound_fifo = (
+            (channel == 1 or channel == 2) and
+            ((ctrl >> 12) & 3) == 3 and
+            (dst == 0x040000A0 or dst == 0x040000A4)
+        )
+        if is_sound_fifo:
+            word32 = True
+            unit_size = 4
+            count = 4
+            dest_mode = 2  # fixed
 
         src_step = self._addr_step(src_mode, unit_size)
         dst_step = self._addr_step(dest_mode, unit_size)
