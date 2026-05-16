@@ -7,8 +7,6 @@ CLI entry point: loads a ROM, opens a pygame window, and runs the main loop.
 import sys
 import argparse
 import traceback
-import threading
-import struct
 
 import numpy as np
 import pygame
@@ -32,32 +30,17 @@ def main() -> None:
     # --- Audio setup: try sounddevice for gapless streaming ---
     audio_enabled = not args.no_audio
     sd_stream = None
-    audio_lock = threading.Lock()
-    audio_ring = bytearray()  # shared ring buffer for streaming
 
     if audio_enabled:
         try:
             import sounddevice as sd
-            def _audio_callback(outdata, frames, time_info, status):
-                nonlocal audio_ring
-                need = frames * 4  # stereo int16 = 4 bytes/frame
-                with audio_lock:
-                    if len(audio_ring) >= need:
-                        chunk = bytes(audio_ring[:need])
-                        del audio_ring[:need]
-                    else:
-                        # Underrun — pad with silence
-                        chunk = bytes(audio_ring) + b'\x00' * (need - len(audio_ring))
-                        audio_ring.clear()
-                arr = np.frombuffer(chunk, dtype=np.int16).reshape(-1, 2)
-                outdata[:] = arr
-
+            # Use a blocking write stream instead of callbacks for reliability
             sd_stream = sd.OutputStream(
                 samplerate=AUDIO_SAMPLE_RATE,
                 channels=2,
                 dtype='int16',
-                blocksize=1024,
-                callback=_audio_callback,
+                blocksize=0,  # let sounddevice choose
+                latency='low',
             )
             sd_stream.start()
         except Exception:
@@ -104,14 +87,9 @@ def main() -> None:
         if audio_enabled and sd_stream is not None:
             try:
                 sample_data = emu.apu.flush_samples()
-                if sample_data:
-                    with audio_lock:
-                        audio_ring.extend(sample_data)
-                        # Cap buffer to ~200ms to prevent drift
-                        max_bytes = AUDIO_SAMPLE_RATE * 4 // 5  # ~200ms
-                        if len(audio_ring) > max_bytes:
-                            excess = len(audio_ring) - max_bytes
-                            del audio_ring[:excess]
+                if sample_data and len(sample_data) >= 4:
+                    arr = np.frombuffer(sample_data, dtype=np.int16).reshape(-1, 2)
+                    sd_stream.write(arr)
             except Exception:
                 pass
 
