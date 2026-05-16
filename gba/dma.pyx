@@ -25,12 +25,10 @@ _IRQ_FLAGS = [IRQ_DMA0, IRQ_DMA0 << 1, IRQ_DMA0 << 2, IRQ_DMA0 << 3]
 _MAX_COUNTS = [0x4000, 0x4000, 0x4000, 0x10000]
 
 
-class _DMAChannel:
-    __slots__ = (
-        'sad', 'dad', 'count', 'control',
-        'internal_sad', 'internal_dad', 'internal_count',
-        'enabled',
-    )
+cdef class _DMAChannel:
+    cdef public unsigned int sad, dad, count, control
+    cdef public unsigned int internal_sad, internal_dad, internal_count
+    cdef public bint enabled
 
     def __init__(self):
         self.sad = 0
@@ -44,8 +42,11 @@ class _DMAChannel:
         self.enabled = False
 
 
-class DMA:
+cdef class DMA:
     """Four-channel DMA controller."""
+    cdef public list channels
+    cdef public object memory
+    cdef public object io
 
     def __init__(self):
         self.channels = [_DMAChannel() for _ in range(4)]
@@ -54,7 +55,7 @@ class DMA:
 
     # -- Control register write ------------------------------------------------
 
-    def write_control(self, int channel, unsigned int value, unsigned int old_value):
+    cpdef write_control(self, int channel, unsigned int value, unsigned int old_value):
         """Called when a DMA channel's CNT_H is written."""
         cdef unsigned int old_enable, new_enable
 
@@ -77,7 +78,7 @@ class DMA:
 
     # -- Trigger interface -----------------------------------------------------
 
-    def check_and_run(self, str trigger):
+    cpdef check_and_run(self, str trigger):
         """Run any enabled channels whose start timing matches *trigger*."""
         cdef int ch_idx, timing_val
 
@@ -92,10 +93,10 @@ class DMA:
 
     # -- Helpers ---------------------------------------------------------------
 
-    def _start_timing(self, int channel):
+    cdef int _start_timing(self, int channel):
         return (self.channels[channel].control >> 12) & 3
 
-    def _addr_step(self, int mode, int unit_size):
+    cdef int _addr_step(self, int mode, int unit_size):
         """Return address delta for a single transfer unit."""
         if mode == 0 or mode == 3:  # increment (3 = increment/reload for dest)
             return unit_size
@@ -103,7 +104,7 @@ class DMA:
             return -unit_size
         return 0  # fixed
 
-    def _run_channel(self, int channel):
+    cdef void _run_channel(self, int channel):
         cdef unsigned int ctrl, unit_size, dest_mode, src_mode
         cdef unsigned int src, dst, count, val
         cdef int src_step, dst_step

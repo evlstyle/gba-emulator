@@ -27,7 +27,13 @@ _OFF_TM0CNT_L = TM0CNT_L - IO_BASE
 _OFF_TM0CNT_H = TM0CNT_H - IO_BASE
 
 
-class IoRegisters:
+cdef class IoRegisters:
+
+    cdef public bytearray data
+    cdef public object dma
+    cdef public object timers
+    cdef public bint halted
+
     def __init__(self):
         self.data = bytearray(IO_SIZE)
         self.dma = None
@@ -35,15 +41,15 @@ class IoRegisters:
         self.halted = False
         self._write_raw16(_OFF_KEYINPUT, 0x03FF)
 
-    def _read_raw16(self, unsigned int offset):
+    cdef unsigned int _read_raw16(self, unsigned int offset):
         return self.data[offset] | (self.data[offset + 1] << 8)
 
-    def _write_raw16(self, unsigned int offset, unsigned int val):
+    cdef _write_raw16(self, unsigned int offset, unsigned int val):
         val &= 0xFFFF
         self.data[offset] = val & 0xFF
         self.data[offset + 1] = (val >> 8) & 0xFF
 
-    def _write_raw32(self, unsigned int offset, unsigned int val):
+    cdef _write_raw32(self, unsigned int offset, unsigned int val):
         val &= 0xFFFFFFFF
         self.data[offset] = val & 0xFF
         self.data[offset + 1] = (val >> 8) & 0xFF
@@ -99,23 +105,23 @@ class IoRegisters:
     def if_(self, val):
         self._write_raw16(_OFF_IF, val)
 
-    def request_interrupt(self, unsigned int flag):
+    cpdef request_interrupt(self, unsigned int flag):
         cdef unsigned int current
         current = self._read_raw16(_OFF_IF)
         self._write_raw16(_OFF_IF, current | flag)
 
-    def read8(self, unsigned int offset):
+    cpdef unsigned int read8(self, unsigned int offset):
         if offset >= IO_SIZE:
             return 0
         return self.data[offset]
 
-    def read16(self, unsigned int offset):
+    cpdef unsigned int read16(self, unsigned int offset):
         offset &= ~1
         if offset + 2 > IO_SIZE:
             return 0
         return self.data[offset] | (self.data[offset + 1] << 8)
 
-    def read32(self, unsigned int offset):
+    cpdef unsigned int read32(self, unsigned int offset):
         offset &= ~3
         if offset + 4 > IO_SIZE:
             return 0
@@ -124,7 +130,7 @@ class IoRegisters:
                 | (self.data[offset + 2] << 16)
                 | (self.data[offset + 3] << 24))
 
-    def write8(self, unsigned int offset, unsigned int val):
+    cpdef write8(self, unsigned int offset, unsigned int val):
         if offset >= IO_SIZE:
             return
         val &= 0xFF
@@ -134,7 +140,7 @@ class IoRegisters:
             return
         self.data[offset] = val
 
-    def write16(self, unsigned int offset, unsigned int val):
+    cpdef write16(self, unsigned int offset, unsigned int val):
         cdef unsigned int current, channel_byte, channel, reg_offset, diff, timer_id, old
         offset &= ~1
         if offset + 2 > IO_SIZE:
@@ -170,16 +176,27 @@ class IoRegisters:
                 return
         self._write_raw16(offset, val)
 
-    def write32(self, unsigned int offset, unsigned int val):
+    cpdef write32(self, unsigned int offset, unsigned int val):
         offset &= ~3
         if offset + 4 > IO_SIZE:
             return
         self.write16(offset, val & 0xFFFF)
         self.write16(offset + 2, (val >> 16) & 0xFFFF)
 
-    read_byte = read8
-    read_halfword = read16
-    read_word = read32
-    write_byte = write8
-    write_halfword = write16
-    write_word = write32
+    cpdef unsigned int read_byte(self, unsigned int offset):
+        return self.read8(offset)
+
+    cpdef unsigned int read_halfword(self, unsigned int offset):
+        return self.read16(offset)
+
+    cpdef unsigned int read_word(self, unsigned int offset):
+        return self.read32(offset)
+
+    cpdef write_byte(self, unsigned int offset, unsigned int val):
+        self.write8(offset, val)
+
+    cpdef write_halfword(self, unsigned int offset, unsigned int val):
+        self.write16(offset, val)
+
+    cpdef write_word(self, unsigned int offset, unsigned int val):
+        self.write32(offset, val)

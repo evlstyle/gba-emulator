@@ -13,8 +13,8 @@ _IRQ_FLAGS = [
 ]
 
 
-class _Timer:
-    __slots__ = ('counter', 'reload', 'control', 'prescaler_counter')
+cdef class _Timer:
+    cdef public unsigned int counter, reload, control, prescaler_counter
 
     def __init__(self):
         self.counter = 0
@@ -23,8 +23,10 @@ class _Timer:
         self.prescaler_counter = 0
 
 
-class Timers:
+cdef class Timers:
     """Manages the four GBA hardware timers."""
+    cdef public list timers
+    cdef public object io
 
     def __init__(self):
         self.timers = [_Timer() for _ in range(4)]
@@ -32,24 +34,24 @@ class Timers:
 
     # -- Query helpers ---------------------------------------------------------
 
-    def _enabled(self, int timer_id):
+    cdef bint _enabled(self, int timer_id):
         return (self.timers[timer_id].control & (1 << 7)) != 0
 
-    def enabled(self, int timer_id):
+    cpdef bint enabled(self, int timer_id):
         return self._enabled(timer_id)
 
-    def _cascade(self, int timer_id):
+    cdef bint _cascade(self, int timer_id):
         return (self.timers[timer_id].control & (1 << 2)) != 0
 
-    def _irq_enabled(self, int timer_id):
+    cdef bint _irq_enabled(self, int timer_id):
         return (self.timers[timer_id].control & (1 << 6)) != 0
 
-    def _prescaler(self, int timer_id):
+    cdef unsigned int _prescaler(self, int timer_id):
         return TIMER_PRESCALERS[self.timers[timer_id].control & 3]
 
     # -- Control writes --------------------------------------------------------
 
-    def write_control(self, int timer_id, unsigned int value, unsigned int old_value):
+    cpdef write_control(self, int timer_id, unsigned int value, unsigned int old_value):
         """Called when TMxCNT_H is written."""
         cdef unsigned int old_enable, new_enable
 
@@ -63,13 +65,13 @@ class Timers:
             tm.counter = tm.reload
             tm.prescaler_counter = 0
 
-    def write_reload(self, int timer_id, unsigned int value):
+    cpdef write_reload(self, int timer_id, unsigned int value):
         """Called when TMxCNT_L is written (sets reload value, not counter)."""
         self.timers[timer_id].reload = value & 0xFFFF
 
     # -- Tick ------------------------------------------------------------------
 
-    def tick(self, int cycles):
+    cpdef tick(self, int cycles):
         """Advance all non-cascade timers by *cycles* CPU cycles."""
         cdef int tid
 
@@ -80,7 +82,7 @@ class Timers:
                 continue  # cascade timers only tick on previous overflow
             self._tick_timer(tid, cycles)
 
-    def _tick_timer(self, int timer_id, int cycles):
+    cdef void _tick_timer(self, int timer_id, int cycles):
         cdef unsigned int prescaler, ticks, new_val
         cdef int overflows
 
@@ -101,7 +103,7 @@ class Timers:
             if timer_id < 3 and overflows > 0:
                 self._cascade_tick(timer_id + 1, overflows)
 
-    def _handle_overflow(self, int timer_id, unsigned int raw_value):
+    cdef int _handle_overflow(self, int timer_id, unsigned int raw_value):
         """Process overflows, returns the number of overflow events."""
         cdef unsigned int reload, range_size, excess
         cdef int overflows
@@ -121,7 +123,7 @@ class Timers:
 
         return overflows
 
-    def _cascade_tick(self, int timer_id, int ticks):
+    cdef void _cascade_tick(self, int timer_id, int ticks):
         """Increment a cascade timer by *ticks* (from previous timer overflow)."""
         cdef unsigned int new_val
         cdef int overflows

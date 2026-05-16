@@ -15,8 +15,11 @@ from .constants import (
 )
 
 
-class Memory:
+cdef class Memory:
     """Address-space router for the GBA's memory map."""
+
+    cdef public bytearray bios, ewram, iwram, palette, vram, oam, sram, rom
+    cdef public object io
 
     def __init__(self):
         self.bios = bytearray(BIOS_SIZE)
@@ -35,7 +38,7 @@ class Memory:
     def load_bios(self, data):
         self.bios[:len(data)] = data
 
-    def _region(self, unsigned int addr):
+    cdef tuple _region(self, unsigned int addr):
         cdef unsigned int page, offset, rom_len
         page = (addr >> 24) & 0xFF
         if page == 0x00:
@@ -64,7 +67,7 @@ class Memory:
             return self.sram, addr & (SRAM_SIZE - 1)
         return None, -1
 
-    def read8(self, unsigned int addr):
+    cpdef unsigned int read8(self, unsigned int addr):
         cdef unsigned int page, offset
         page = (addr >> 24) & 0xFF
         if page == 0x04 and self.io is not None:
@@ -74,7 +77,7 @@ class Memory:
             return 0
         return region[offset]
 
-    def read16(self, unsigned int addr):
+    cpdef unsigned int read16(self, unsigned int addr):
         cdef unsigned int page, offset
         addr &= ~1
         page = (addr >> 24) & 0xFF
@@ -85,7 +88,7 @@ class Memory:
             return 0
         return region[offset] | (region[offset + 1] << 8)
 
-    def read32(self, unsigned int addr):
+    cpdef unsigned int read32(self, unsigned int addr):
         cdef unsigned int page, offset
         addr &= ~3
         page = (addr >> 24) & 0xFF
@@ -99,7 +102,7 @@ class Memory:
                 | (region[offset + 2] << 16)
                 | (region[offset + 3] << 24))
 
-    def write8(self, unsigned int addr, unsigned int val):
+    cpdef write8(self, unsigned int addr, unsigned int val):
         cdef unsigned int page, offset
         val &= 0xFF
         page = (addr >> 24) & 0xFF
@@ -113,7 +116,7 @@ class Memory:
             return
         region[offset] = val
 
-    def write16(self, unsigned int addr, unsigned int val):
+    cpdef write16(self, unsigned int addr, unsigned int val):
         cdef unsigned int page, offset
         addr &= ~1
         val &= 0xFFFF
@@ -129,7 +132,7 @@ class Memory:
         region[offset] = val & 0xFF
         region[offset + 1] = (val >> 8) & 0xFF
 
-    def write32(self, unsigned int addr, unsigned int val):
+    cpdef write32(self, unsigned int addr, unsigned int val):
         cdef unsigned int page, offset
         addr &= ~3
         val &= 0xFFFFFFFF
@@ -147,9 +150,20 @@ class Memory:
         region[offset + 2] = (val >> 16) & 0xFF
         region[offset + 3] = (val >> 24) & 0xFF
 
-    read_byte = read8
-    read_halfword = read16
-    read_word = read32
-    write_byte = write8
-    write_halfword = write16
-    write_word = write32
+    cpdef unsigned int read_byte(self, unsigned int addr):
+        return self.read8(addr)
+
+    cpdef unsigned int read_halfword(self, unsigned int addr):
+        return self.read16(addr)
+
+    cpdef unsigned int read_word(self, unsigned int addr):
+        return self.read32(addr)
+
+    cpdef write_byte(self, unsigned int addr, unsigned int val):
+        self.write8(addr, val)
+
+    cpdef write_halfword(self, unsigned int addr, unsigned int val):
+        self.write16(addr, val)
+
+    cpdef write_word(self, unsigned int addr, unsigned int val):
+        self.write32(addr, val)

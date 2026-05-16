@@ -108,8 +108,17 @@ cdef int _oam_affine_param_c(bytearray oam, unsigned int group, unsigned int ind
     return val - 0x10000 if val >= 0x8000 else val
 
 
-class PPU:
+cdef class PPU:
     """Scanline-based Pixel Processing Unit for the GBA."""
+
+    cdef public object memory
+    cdef public object io
+    cdef public bytearray framebuffer
+    cdef public int cycle_counter
+    cdef public bint _in_hblank
+    cdef public object dma
+    cdef public list _sprite_buffer
+    cdef public list _sprite_priority
 
     def __init__(self, object memory, object io):
         self.memory = memory
@@ -148,17 +157,17 @@ class PPU:
     # I/O register helpers
     # ------------------------------------------------------------------
 
-    def _read_io16(self, unsigned int offset):
+    cdef unsigned int _read_io16(self, unsigned int offset):
         """Read a 16-bit I/O register. *offset* is relative to 0x0400_0000."""
         cdef bytearray regs = self.io.data
         return regs[offset] | (regs[offset + 1] << 8)
 
-    def _write_io16(self, unsigned int offset, unsigned int value):
+    cdef void _write_io16(self, unsigned int offset, unsigned int value):
         cdef bytearray regs = self.io.data
         regs[offset] = value & 0xFF
         regs[offset + 1] = (value >> 8) & 0xFF
 
-    def _read_io32(self, unsigned int offset):
+    cdef unsigned int _read_io32(self, unsigned int offset):
         cdef bytearray regs = self.io.data
         return (
             regs[offset]
@@ -171,7 +180,7 @@ class PPU:
     # Tick — main entry point called by the emulator loop
     # ------------------------------------------------------------------
 
-    def tick(self, int cycles):
+    cpdef bint tick(self, int cycles):
         """Advance the PPU by *cycles* CPU cycles.
 
         Returns ``True`` when a full frame has been completed (VBLANK start),
@@ -241,13 +250,13 @@ class PPU:
     # IRQ / DMA helpers
     # ------------------------------------------------------------------
 
-    def _request_irq(self, unsigned int irq_bit):
+    cdef void _request_irq(self, unsigned int irq_bit):
         """Set the corresponding bit in IF (0x04000202)."""
         cdef unsigned int offset = 0x202
         cdef unsigned int current = self._read_io16(offset)
         self._write_io16(offset, current | irq_bit)
 
-    def _trigger_dma(self, unsigned int timing):
+    cdef void _trigger_dma(self, unsigned int timing):
         """Notify DMA controller of a timing event (hblank / vblank)."""
         if self.dma is not None and hasattr(self.dma, "check_and_run"):
             trigger_map = {1: "vblank", 2: "hblank"}
@@ -259,7 +268,7 @@ class PPU:
     # Rendering entry
     # ------------------------------------------------------------------
 
-    def render_scanline(self, int line):
+    cpdef void render_scanline(self, int line):
         """Render a single visible scanline into the framebuffer."""
         cdef unsigned int dispcnt, mode, forced_blank
         cdef int row_offset, i
@@ -294,7 +303,7 @@ class PPU:
     # Bitmap mode renderers
     # ------------------------------------------------------------------
 
-    def _render_mode3(self, int line, bytearray fb, int row_off):
+    cdef void _render_mode3(self, int line, bytearray fb, int row_off):
         """Mode 3 — 240x160, 15-bit direct color."""
         cdef bytearray vram = self.memory.vram
         cdef unsigned int vram_row = line * SCREEN_WIDTH * 2
@@ -309,7 +318,7 @@ class PPU:
             fb[idx + 2] = lut[(color >> 10) & 0x1F]
             idx += 3
 
-    def _render_mode4(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
+    cdef void _render_mode4(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
         """Mode 4 — 240x160, 8-bit indexed, double-buffered."""
         cdef bytearray vram = self.memory.vram
         cdef bytearray palette = self.memory.palette
@@ -327,7 +336,7 @@ class PPU:
             fb[idx + 2] = lut[(color >> 10) & 0x1F]
             idx += 3
 
-    def _render_mode5(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
+    cdef void _render_mode5(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
         """Mode 5 — 160x128, 15-bit direct color, double-buffered."""
         cdef bytearray vram = self.memory.vram
         cdef unsigned int frame_base = 0xA000 if (dispcnt & 0x10) else 0
@@ -367,7 +376,7 @@ class PPU:
     # Tile mode renderer (modes 0, 1, 2)
     # ------------------------------------------------------------------
 
-    def _render_tile_mode(
+    cdef void _render_tile_mode(
         self,
         int line,
         bytearray fb,
@@ -445,7 +454,7 @@ class PPU:
     # Regular (non-affine) background line
     # ------------------------------------------------------------------
 
-    def _render_regular_bg_line(
+    cdef void _render_regular_bg_line(
         self,
         unsigned int bg,
         int line,
@@ -531,7 +540,7 @@ class PPU:
     # Affine background line (simplified — scrolling only, no rotation)
     # ------------------------------------------------------------------
 
-    def _render_affine_bg_line(
+    cdef void _render_affine_bg_line(
         self,
         unsigned int bg,
         int line,
@@ -616,7 +625,7 @@ class PPU:
     # Sprite rendering
     # ------------------------------------------------------------------
 
-    def _render_sprites_line(
+    cdef void _render_sprites_line(
         self,
         int line,
         bytearray palette,
@@ -752,7 +761,7 @@ class PPU:
                         palette, lut, sr, sg, sb, sp,
                     )
 
-    def _write_sprite_pixel(
+    cdef void _write_sprite_pixel(
         self,
         int x,
         unsigned int prio,
@@ -782,7 +791,7 @@ class PPU:
         sb[x] = lut[(c >> 10) & 0x1F]
         sp[x] = prio
 
-    def _sprite_tile_pixel(
+    cdef int _sprite_tile_pixel(
         self,
         bytearray vram,
         unsigned int base_tile,

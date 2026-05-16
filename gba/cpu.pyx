@@ -89,10 +89,22 @@ cdef inline tuple rotate_right(unsigned int val, int amount):
     return result, carry
 
 
-class CPU:
+cdef class CPU:
     """ARM7TDMI processor emulation."""
 
-    def __init__(self, memory):
+    cdef public object memory
+    cdef public list registers
+    cdef public unsigned int cpsr
+    cdef public dict spsr
+    cdef public dict banked_sp
+    cdef public dict banked_lr
+    cdef public list banked_fiq_r8_r12
+    cdef public list banked_usr_r8_r12
+    cdef public bint halted
+    cdef public object io
+    cdef public int cycles
+
+    def __init__(self, object memory):
         self.memory = memory
 
         # 16 general-purpose registers r0-r15
@@ -201,7 +213,7 @@ class CPU:
 
     # ─── Flag helpers ────────────────────────────────────────────────────
 
-    def set_nz(self, value):
+    cpdef set_nz(self, value):
         """Set N and Z flags based on a 32-bit result value."""
         cdef unsigned int v
         v = <unsigned int>(value & MASK_32)
@@ -210,7 +222,7 @@ class CPU:
 
     # ─── Condition evaluation ────────────────────────────────────────────
 
-    def check_condition(self, unsigned int cond):
+    cpdef check_condition(self, unsigned int cond):
         """Evaluate an ARM condition code (bits 31-28 of an ARM instruction).
 
         Returns True if the condition passes.
@@ -250,7 +262,7 @@ class CPU:
 
     # ─── Mode switching ──────────────────────────────────────────────────
 
-    def switch_mode(self, new_mode):
+    cpdef switch_mode(self, new_mode):
         """Bank current registers and load the new mode's banked registers."""
         cdef int old_mode, i
         old_mode = self.mode
@@ -282,7 +294,7 @@ class CPU:
         if new_mode in _BANKED_MODES or new_mode == MODE_USR or new_mode == MODE_SYS:
             self._load_banked(new_mode)
 
-    def _save_banked(self, mode):
+    cdef _save_banked(self, mode):
         """Save current SP/LR into the bank for the given mode."""
         cdef int key
         key = self._bank_key(mode)
@@ -290,7 +302,7 @@ class CPU:
             self.banked_sp[key] = self.registers[SP]
             self.banked_lr[key] = self.registers[LR]
 
-    def _load_banked(self, mode):
+    cdef _load_banked(self, mode):
         """Load SP/LR from the bank for the given mode."""
         cdef int key
         key = self._bank_key(mode)
@@ -325,7 +337,7 @@ class CPU:
 
     # ─── Interrupt handling ──────────────────────────────────────────────
 
-    def check_interrupts(self):
+    cpdef check_interrupts(self):
         """Check and raise IRQ if conditions are met."""
         cdef unsigned int ime, ie, if_
         if self.irq_disabled:
@@ -340,7 +352,7 @@ class CPU:
         if ie & if_:
             self.raise_irq()
 
-    def raise_irq(self):
+    cpdef raise_irq(self):
         """Raise an IRQ exception."""
         cdef unsigned int lr_val, ie, if_, fired, old_bios_if
         cdef unsigned int bios_if_addr
@@ -377,7 +389,7 @@ class CPU:
 
     # ─── Main step ───────────────────────────────────────────────────────
 
-    def step(self):
+    cpdef step(self):
         """Fetch, decode, and execute one instruction. Returns cycles consumed."""
         cdef unsigned int pc, instruction
         cdef int cycles
