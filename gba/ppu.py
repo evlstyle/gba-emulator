@@ -74,6 +74,7 @@ class PPU:
         "cycle_counter",
         "memory",
         "io",
+        "dma",
         "_in_hblank",
         "_line_buffers",
         "_sprite_buffer",
@@ -90,11 +91,18 @@ class PPU:
         self.cycle_counter: int = 0
         self._in_hblank: bool = False
 
+        # DMA controller reference (set by Emulator after construction)
+        self.dma: object = None
+
         # Per-scanline working buffers — reused every line to avoid allocation.
         # _line_buffers[bg] stores (color_index, priority) or None per pixel.
         # We use simple lists for speed.
         self._sprite_buffer: list[int] = [0] * SCREEN_WIDTH
         self._sprite_priority: list[int] = [4] * SCREEN_WIDTH
+
+        # Initialize VCOUNT to TOTAL_LINES-1 so the first tick wraps to 0
+        # and renders line 0 correctly.
+        self._write_io16(0x06, TOTAL_LINES - 1)
 
     # ------------------------------------------------------------------
     # Color helpers
@@ -212,9 +220,11 @@ class PPU:
 
     def _trigger_dma(self, timing: int) -> None:
         """Notify DMA controller of a timing event (hblank / vblank)."""
-        dma = getattr(self.memory, "dma", None)
-        if dma is not None and hasattr(dma, "on_timing"):
-            dma.on_timing(timing)
+        if self.dma is not None and hasattr(self.dma, "check_and_run"):
+            trigger_map = {1: "vblank", 2: "hblank"}
+            trigger_str = trigger_map.get(timing)
+            if trigger_str:
+                self.dma.check_and_run(trigger_str)
 
     # ------------------------------------------------------------------
     # Rendering entry

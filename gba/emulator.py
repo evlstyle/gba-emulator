@@ -35,6 +35,7 @@ class Emulator:
         self.io.timers = self.timers
         self.dma.memory = self.memory
         self.dma.io = self.io
+        self.ppu.dma = self.dma
         self.timers.io = self.io
         self.cpu.io = self.io
 

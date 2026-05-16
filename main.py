@@ -61,8 +61,8 @@ def main() -> None:
         except Exception as exc:
             print(f"Emulation error: {exc}")
             traceback.print_exc()
-            running = False
-            continue
+            # Don't immediately exit — show last framebuffer so user sees state
+            pass
 
         # ---- Render framebuffer ----
         framebuffer = emu.get_framebuffer()
