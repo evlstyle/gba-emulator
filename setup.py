@@ -10,24 +10,38 @@ try:
 except ImportError:
     USE_CYTHON = False
 
-# All .pyx modules to compile
-_MODULES = [
-    "gba.memory",
+# C core source files (compiled into core_wrapper extension)
+_C_CORE_SOURCES = [
+    os.path.join("c_core", "memory.c"),
+    os.path.join("c_core", "cpu.c"),
+    os.path.join("c_core", "arm.c"),
+    os.path.join("c_core", "thumb.c"),
+    os.path.join("c_core", "bios.c"),
+]
+
+# Pure-Cython modules (no C core dependency)
+_CYTHON_MODULES = [
     "gba.io_registers",
-    "gba.cpu",
-    "gba.arm",
-    "gba.thumb",
-    "gba.ppu",
     "gba.dma",
     "gba.timers",
-    "gba.bios",
+    "gba.ppu",
 ]
 
 ext = ".pyx" if USE_CYTHON else ".c"
+
 extensions = [
-    Extension(mod, [mod.replace(".", os.sep) + ext])
-    for mod in _MODULES
+    Extension(mod, [mod.replace(".", os.sep) + ext], include_dirs=["."])
+    for mod in _CYTHON_MODULES
 ]
+
+# core_wrapper links all C core sources
+extensions.append(
+    Extension(
+        "gba.core_wrapper",
+        [os.path.join("gba", "core_wrapper" + ext)] + _C_CORE_SOURCES,
+        include_dirs=["."],
+    )
+)
 
 if USE_CYTHON:
     extensions = cythonize(

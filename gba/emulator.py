@@ -4,10 +4,8 @@ Creates every hardware component, wires them together, and drives the
 per-frame tick loop:  CPU → Timers → PPU → Input → Interrupts.
 """
 
-from gba.memory import Memory
-from gba.cpu import CPU
+from gba.core_wrapper import CMemory, CCPU
 from gba.ppu import PPU
-from gba.io_registers import IoRegisters
 from gba.dma import DMA
 from gba.timers import Timers
 from gba.input import Input
@@ -20,24 +18,25 @@ class Emulator:
     """Top-level emulator that owns and connects all GBA sub-systems."""
 
     def __init__(self) -> None:
-        # Instantiate every component
-        self.memory = Memory()
-        self.io = IoRegisters()
-        self.cpu = CPU(self.memory)
-        self.ppu = PPU(self.memory, self.io)
+        # C-backed memory and CPU
+        self.memory = CMemory()
+        self.cpu = CCPU(self.memory)
+
+        # Cython peripherals
+        self.ppu = PPU(self.memory)
         self.dma = DMA()
         self.timers = Timers()
         self.input = Input()
 
-        # Cross-wire references so components can talk to each other
-        self.memory.io = self.io
-        self.io.dma = self.dma
-        self.io.timers = self.timers
+        # Wire DMA/Timers into CMemory's IO callback
+        self.memory.dma = self.dma
+        self.memory.timers = self.timers
+
+        # DMA needs memory access for transfers and IO for IRQs
         self.dma.memory = self.memory
-        self.dma.io = self.io
+        self.dma.io = self.memory  # CMemory has request_interrupt()
         self.ppu.dma = self.dma
-        self.timers.io = self.io
-        self.cpu.io = self.io
+        self.timers.io = self.memory  # CMemory has request_interrupt()
 
         # Frame skip: 0 = no skip, N = render every Nth frame
         self.frame_skip = 0
@@ -54,18 +53,13 @@ class Emulator:
         self.memory.load_rom(rom_data)
 
     def load_bios(self, bios_path: str) -> None:
-        """Load a GBA BIOS image. Must be called before load_rom or run_frame.
-
-        When a BIOS is present the CPU boots from address 0x00000000
-        (the BIOS entry point) instead of jumping straight to the ROM.
-        """
+        """Load a GBA BIOS image."""
         with open(bios_path, "rb") as f:
             bios_data = f.read()
         self.memory.load_bios(bios_data)
         # Boot from BIOS reset vector instead of ROM
-        from gba.constants import MODE_SVC, CPSR_I_BIT, CPSR_F_BIT
-        self.cpu.registers[15] = 0x00000000
-        self.cpu.cpsr = MODE_SVC | (1 << CPSR_I_BIT) | (1 << CPSR_F_BIT)
+        self.cpu.pc = 0x00000000
+        self.cpu.cpsr = 0x13 | (1 << 7) | (1 << 6)  # MODE_SVC | I | F
 
     # ------------------------------------------------------------------
     # Frame loop
@@ -76,34 +70,26 @@ class Emulator:
 
         Returns True once the PPU signals that a frame has been completed.
         """
-        frame_complete = False
-
-        # Cache attribute lookups in local variables for the tight loop
         cpu = self.cpu
         timers = self.timers
         ppu = self.ppu
-        io = self.io
         input_dev = self.input
-        keyinput_offset = _KEYINPUT_OFFSET
+        memory = self.memory
 
-        while not frame_complete:
-            # --- CPU ---
-            if not cpu.halted:
-                cycles = cpu.step()
-            else:
-                cycles = 1
+        # Write input once per frame (rarely changes mid-frame)
+        memory.write16(0x04000130, input_dev.keyinput)
 
-            # --- Timers ---
+        # Run in per-scanline batches: 1232 cycles each, 228 scanlines/frame
+        # This reduces Python loop overhead from ~280K to ~228 iterations.
+        cdef_scanline_cycles = 1232
+        while True:
+            # Batch CPU execution for one scanline
+            cycles = cpu.run(cdef_scanline_cycles)
+
+            # Tick timers and PPU for the batch
             timers.tick(cycles)
-
-            # --- PPU (scanline-based) ---
-            frame_complete = ppu.tick(cycles)
-
-            # --- Input register ---
-            io.write16(keyinput_offset, input_dev.keyinput)
-
-            # --- Interrupts ---
-            cpu.check_interrupts()
+            if ppu.tick(cycles):
+                break  # frame complete
 
         self._frame_count += 1
         return True
