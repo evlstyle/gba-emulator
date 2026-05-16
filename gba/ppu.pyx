@@ -125,6 +125,10 @@ cdef class PPU:
     cdef public object dma
     cdef public list _sprite_buffer
     cdef public list _sprite_priority
+    # Per-scanline compositing state for windowing & blending
+    cdef list _sl_layer
+    cdef list _sl2_r, _sl2_g, _sl2_b, _sl2_layer
+    cdef object _win_flags
 
     def __init__(self, CMemory cmem):
         self.cmem = cmem
@@ -141,6 +145,12 @@ cdef class PPU:
         # Per-scanline working buffers — reused every line to avoid allocation.
         self._sprite_buffer = [0] * SCREEN_WIDTH
         self._sprite_priority = [4] * SCREEN_WIDTH
+        self._sl_layer = [5] * SCREEN_WIDTH
+        self._sl2_r = [0] * SCREEN_WIDTH
+        self._sl2_g = [0] * SCREEN_WIDTH
+        self._sl2_b = [0] * SCREEN_WIDTH
+        self._sl2_layer = [5] * SCREEN_WIDTH
+        self._win_flags = None
 
         # Initialize VCOUNT to TOTAL_LINES-1 so the first tick wraps to 0
         # and renders line 0 correctly.
@@ -204,7 +214,10 @@ cdef class PPU:
             if dispstat & DISPSTAT_HBLANK_IRQ:
                 self._request_irq(IRQ_HBLANK)
 
-            self._trigger_dma(DMA_TRIGGER_HBLANK)
+            # Only trigger H-blank DMA during visible scanlines (0-159)
+            vcount = self._read_io16(0x06)
+            if vcount < SCREEN_HEIGHT:
+                self._trigger_dma(DMA_TRIGGER_HBLANK)
 
         # --- End-of-scanline transition --------------------------------
         if self.cycle_counter >= SCANLINE_CYCLES:
@@ -266,6 +279,90 @@ cdef class PPU:
             trigger_str = trigger_map.get(timing)
             if trigger_str:
                 self.dma.check_and_run(trigger_str)
+
+    # ------------------------------------------------------------------
+    # Windowing
+    # ------------------------------------------------------------------
+
+    cdef list _compute_window_flags(self, int line, unsigned int dispcnt):
+        """Compute per-pixel window enable flags for the scanline.
+
+        Returns None if no windowing is active.
+        Bit layout per pixel: 0=BG0, 1=BG1, 2=BG2, 3=BG3, 4=OBJ, 5=ColorFX
+        """
+        cdef unsigned int win0_en = (dispcnt >> 13) & 1
+        cdef unsigned int win1_en = (dispcnt >> 14) & 1
+        cdef unsigned int obj_win_en = (dispcnt >> 15) & 1
+
+        if not (win0_en or win1_en or obj_win_en):
+            return None
+
+        cdef unsigned int winin = self._read_io16(0x48)
+        cdef unsigned int winout = self._read_io16(0x4A)
+        cdef unsigned int win0_flags = winin & 0x3F
+        cdef unsigned int win1_flags = (winin >> 8) & 0x3F
+        cdef unsigned int outside_flags = winout & 0x3F
+
+        cdef unsigned int win0h, win0v, win1h, win1v
+        cdef unsigned int win0_x1, win0_x2, win0_y1, win0_y2
+        cdef unsigned int win1_x1, win1_x2, win1_y1, win1_y2
+        cdef bint in_win0_v = False, in_win1_v = False
+
+        win0_x1 = 0
+        win0_x2 = 0
+        win1_x1 = 0
+        win1_x2 = 0
+
+        if win0_en:
+            win0h = self._read_io16(0x40)
+            win0v = self._read_io16(0x44)
+            win0_x1 = (win0h >> 8) & 0xFF
+            win0_x2 = win0h & 0xFF
+            win0_y1 = (win0v >> 8) & 0xFF
+            win0_y2 = win0v & 0xFF
+            if win0_y1 <= win0_y2:
+                in_win0_v = (line >= <int>win0_y1 and line < <int>win0_y2)
+            else:
+                in_win0_v = (line >= <int>win0_y1 or line < <int>win0_y2)
+
+        if win1_en:
+            win1h = self._read_io16(0x42)
+            win1v = self._read_io16(0x46)
+            win1_x1 = (win1h >> 8) & 0xFF
+            win1_x2 = win1h & 0xFF
+            win1_y1 = (win1v >> 8) & 0xFF
+            win1_y2 = win1v & 0xFF
+            if win1_y1 <= win1_y2:
+                in_win1_v = (line >= <int>win1_y1 and line < <int>win1_y2)
+            else:
+                in_win1_v = (line >= <int>win1_y1 or line < <int>win1_y2)
+
+        cdef list mask = []
+        cdef unsigned int x, flags
+        cdef bint in_h
+
+        for x in range(SCREEN_WIDTH):
+            flags = outside_flags
+
+            if win1_en and in_win1_v:
+                if win1_x1 <= win1_x2:
+                    in_h = (x >= win1_x1 and x < win1_x2)
+                else:
+                    in_h = (x >= win1_x1 or x < win1_x2)
+                if in_h:
+                    flags = win1_flags
+
+            if win0_en and in_win0_v:
+                if win0_x1 <= win0_x2:
+                    in_h = (x >= win0_x1 and x < win0_x2)
+                else:
+                    in_h = (x >= win0_x1 or x < win0_x2)
+                if in_h:
+                    flags = win0_flags
+
+            mask.append(flags)
+
+        return mask
 
     # ------------------------------------------------------------------
     # Rendering entry
@@ -427,6 +524,23 @@ cdef class PPU:
         cdef list scanline_b = [bd_b] * SCREEN_WIDTH
         cdef list scanline_prio = [4] * SCREEN_WIDTH
 
+        # Initialize layer tracking for blending
+        cdef list sl_layer = self._sl_layer
+        cdef list sl2_r = self._sl2_r
+        cdef list sl2_g = self._sl2_g
+        cdef list sl2_b = self._sl2_b
+        cdef list sl2_layer = self._sl2_layer
+        for x in range(SCREEN_WIDTH):
+            sl_layer[x] = 5  # backdrop
+            sl2_r[x] = bd_r
+            sl2_g[x] = bd_g
+            sl2_b[x] = bd_b
+            sl2_layer[x] = 5
+
+        # Compute window flags
+        cdef list win_flags = self._compute_window_flags(line, dispcnt)
+        self._win_flags = win_flags
+
         # Render each BG (lowest priority first so higher priority overwrites)
         is_affine = {2: False, 3: False}
         if mode == 1:
@@ -449,6 +563,9 @@ cdef class PPU:
         # Sprites
         if dispcnt & (1 << 12):
             self._render_sprites_line(line, lut, scanline_r, scanline_g, scanline_b, scanline_prio)
+
+        # Apply color effects (blending / brightness)
+        self._apply_color_effects(scanline_r, scanline_g, scanline_b)
 
         # Write composited scanline to framebuffer
         cdef unsigned char* fb_ptr = <unsigned char*>fb
@@ -535,15 +652,28 @@ cdef class PPU:
             if color_idx == 0:
                 continue  # transparent
 
+            # Window check: skip pixel if BG not visible in this window region
+            wf = self._win_flags
+            if wf is not None and not ((<unsigned int>wf[x] >> bg) & 1):
+                continue
+
             pal_addr = color_idx * 2
             if palette_mode == 0:
                 pal_addr = (pal_num * 16 + color_idx) * 2
 
             c = pal_ptr[pal_addr] | (pal_ptr[pal_addr + 1] << 8)
+
+            # Push current top to second layer for blending
+            self._sl2_r[x] = sr[x]
+            self._sl2_g[x] = sg[x]
+            self._sl2_b[x] = sb[x]
+            self._sl2_layer[x] = self._sl_layer[x]
+
             sr[x] = lut[c & 0x1F]
             sg[x] = lut[(c >> 5) & 0x1F]
             sb[x] = lut[(c >> 10) & 0x1F]
             sp[x] = prio
+            self._sl_layer[x] = bg
 
     # ------------------------------------------------------------------
     # Affine background line (simplified — scrolling only, no rotation)
@@ -623,12 +753,25 @@ cdef class PPU:
             if color_idx == 0:
                 continue
 
+            # Window check
+            wf = self._win_flags
+            if wf is not None and not ((<unsigned int>wf[x] >> bg) & 1):
+                continue
+
             pal_addr = color_idx * 2
             c = pal_ptr[pal_addr] | (pal_ptr[pal_addr + 1] << 8)
+
+            # Push current top to second layer for blending
+            self._sl2_r[x] = sr[x]
+            self._sl2_g[x] = sg[x]
+            self._sl2_b[x] = sb[x]
+            self._sl2_layer[x] = self._sl_layer[x]
+
             sr[x] = lut[c & 0x1F]
             sg[x] = lut[(c >> 5) & 0x1F]
             sb[x] = lut[(c >> 10) & 0x1F]
             sp[x] = prio
+            self._sl_layer[x] = bg
 
     # ------------------------------------------------------------------
     # Sprite rendering
@@ -788,16 +931,29 @@ cdef class PPU:
         if prio > <unsigned int>sp[x]:
             return
 
+        # Window check for OBJ (bit 4)
+        wf = self._win_flags
+        if wf is not None and not ((<unsigned int>wf[x] >> 4) & 1):
+            return
+
         if palette_mode == 0:
             pal_addr = 0x200 + (pal_num * 16 + cidx) * 2
         else:
             pal_addr = 0x200 + cidx * 2
 
         c = pal_ptr[pal_addr] | (pal_ptr[pal_addr + 1] << 8)
+
+        # Push current top to second layer for blending
+        self._sl2_r[x] = sr[x]
+        self._sl2_g[x] = sg[x]
+        self._sl2_b[x] = sb[x]
+        self._sl2_layer[x] = self._sl_layer[x]
+
         sr[x] = lut[c & 0x1F]
         sg[x] = lut[(c >> 5) & 0x1F]
         sb[x] = lut[(c >> 10) & 0x1F]
         sp[x] = prio
+        self._sl_layer[x] = 4  # OBJ
 
     cdef int _sprite_tile_pixel(
         self,
@@ -842,6 +998,89 @@ cdef class PPU:
             if byte_addr >= vram_len:
                 return 0
             return vram_ptr[byte_addr]
+
+    # ------------------------------------------------------------------
+    # Color effects (blending / brightness)
+    # ------------------------------------------------------------------
+
+    cdef void _apply_color_effects(self, list sr, list sg, list sb):
+        """Apply color effects (alpha blend, brighten, darken) to the scanline."""
+        cdef unsigned int bldcnt = self._read_io16(0x50)
+        cdef unsigned int effect = (bldcnt >> 6) & 3
+        if effect == 0:
+            return
+
+        cdef unsigned int first_targets = bldcnt & 0x3F
+        cdef unsigned int second_targets = (bldcnt >> 8) & 0x3F
+        cdef unsigned int bldalpha, evy_raw
+        cdef int eva, evb, evy
+        cdef unsigned int x, top_layer, bot_layer
+        cdef int r, g, b
+        cdef list sl_layer = self._sl_layer
+        cdef list sl2_r = self._sl2_r
+        cdef list sl2_g = self._sl2_g
+        cdef list sl2_b = self._sl2_b
+        cdef list sl2_layer = self._sl2_layer
+        cdef object wf = self._win_flags
+
+        if effect == 1:
+            # Alpha blend between first and second target layers
+            bldalpha = self._read_io16(0x52)
+            eva = bldalpha & 0x1F
+            if eva > 16:
+                eva = 16
+            evb = (bldalpha >> 8) & 0x1F
+            if evb > 16:
+                evb = 16
+            for x in range(SCREEN_WIDTH):
+                if wf is not None and not ((<unsigned int>wf[x] >> 5) & 1):
+                    continue
+                top_layer = <unsigned int>sl_layer[x]
+                if not ((first_targets >> top_layer) & 1):
+                    continue
+                bot_layer = <unsigned int>sl2_layer[x]
+                if not ((second_targets >> bot_layer) & 1):
+                    continue
+                r = (<int>sr[x] * eva + <int>sl2_r[x] * evb) >> 4
+                g = (<int>sg[x] * eva + <int>sl2_g[x] * evb) >> 4
+                b = (<int>sb[x] * eva + <int>sl2_b[x] * evb) >> 4
+                sr[x] = r if r < 256 else 255
+                sg[x] = g if g < 256 else 255
+                sb[x] = b if b < 256 else 255
+
+        elif effect == 2:
+            # Brighten (increase toward white)
+            evy_raw = self._read_io16(0x54) & 0x1F
+            evy = <int>evy_raw if evy_raw <= 16 else 16
+            for x in range(SCREEN_WIDTH):
+                if wf is not None and not ((<unsigned int>wf[x] >> 5) & 1):
+                    continue
+                top_layer = <unsigned int>sl_layer[x]
+                if not ((first_targets >> top_layer) & 1):
+                    continue
+                r = <int>sr[x]
+                g = <int>sg[x]
+                b = <int>sb[x]
+                sr[x] = r + ((255 - r) * evy >> 4)
+                sg[x] = g + ((255 - g) * evy >> 4)
+                sb[x] = b + ((255 - b) * evy >> 4)
+
+        elif effect == 3:
+            # Darken (decrease toward black)
+            evy_raw = self._read_io16(0x54) & 0x1F
+            evy = <int>evy_raw if evy_raw <= 16 else 16
+            for x in range(SCREEN_WIDTH):
+                if wf is not None and not ((<unsigned int>wf[x] >> 5) & 1):
+                    continue
+                top_layer = <unsigned int>sl_layer[x]
+                if not ((first_targets >> top_layer) & 1):
+                    continue
+                r = <int>sr[x]
+                g = <int>sg[x]
+                b = <int>sb[x]
+                sr[x] = r - (r * evy >> 4)
+                sg[x] = g - (g * evy >> 4)
+                sb[x] = b - (b * evy >> 4)
 
     # ------------------------------------------------------------------
     # Tile data reading helpers (public API)
