@@ -400,8 +400,10 @@ static int format5_hi_reg_bx(GBACPU *cpu, uint16_t instruction) {
     case 0: /* ADD (no flags) */
         result = (cpu->regs[rd] + rs_val) & MASK_32;
         cpu->regs[rd] = result;
-        if (rd == REG_PC)
+        if (rd == REG_PC) {
             cpu->regs[REG_PC] &= ~1u;
+            cpu->branched = 1;
+        }
         break;
     case 1: /* CMP */
         rd_val = cpu->regs[rd];
@@ -412,8 +414,10 @@ static int format5_hi_reg_bx(GBACPU *cpu, uint16_t instruction) {
         break;
     case 2: /* MOV (no flags) */
         cpu->regs[rd] = rs_val & MASK_32;
-        if (rd == REG_PC)
+        if (rd == REG_PC) {
             cpu->regs[REG_PC] &= ~1u;
+            cpu->branched = 1;
+        }
         break;
     case 3: /* BX */
         target = rs_val;
@@ -425,6 +429,7 @@ static int format5_hi_reg_bx(GBACPU *cpu, uint16_t instruction) {
             cpu->cpsr &= ~CPSR_T;
             cpu->regs[REG_PC] = (target & ~3u) & MASK_32;
         }
+        cpu->branched = 1;
         break;
     }
 
@@ -441,7 +446,13 @@ static int format6_pc_relative_load(GBACPU *cpu, uint16_t instruction) {
     uint32_t pc_val = cpu->regs[REG_PC] & ~2u;
     uint32_t address = (pc_val + (imm8 * 4)) & MASK_32;
 
-    cpu->regs[rd] = gba_mem_read32(cpu->mem, address);
+    /* PC-relative load is always word-aligned, but apply rotation for safety */
+    uint32_t aligned = address & ~3u;
+    uint32_t data = gba_mem_read32(cpu->mem, aligned);
+    int rotate = (int)(address & 3) * 8;
+    if (rotate)
+        data = (data >> rotate) | (data << (32 - rotate));
+    cpu->regs[rd] = data;
 
     return 3;
 }
@@ -459,10 +470,17 @@ static int format7_load_store_reg(GBACPU *cpu, uint16_t instruction) {
     uint32_t address = (cpu->regs[rb] + cpu->regs[ro]) & MASK_32;
 
     if (load) {
-        if (byte)
+        if (byte) {
             cpu->regs[rd] = gba_mem_read8(cpu->mem, address);
-        else
-            cpu->regs[rd] = gba_mem_read32(cpu->mem, address);
+        } else {
+            /* ARM7TDMI: unaligned LDR does aligned read + rotate */
+            uint32_t aligned = address & ~3u;
+            uint32_t data = gba_mem_read32(cpu->mem, aligned);
+            int rotate = (int)(address & 3) * 8;
+            if (rotate)
+                data = (data >> rotate) | (data << (32 - rotate));
+            cpu->regs[rd] = data;
+        }
     } else {
         if (byte)
             gba_mem_write8(cpu->mem, address, (uint8_t)(cpu->regs[rd] & 0xFF));
@@ -527,10 +545,16 @@ static int format9_load_store_imm(GBACPU *cpu, uint16_t instruction) {
         address = (cpu->regs[rb] + (offset5 * 4)) & MASK_32;
 
     if (load) {
-        if (byte)
+        if (byte) {
             cpu->regs[rd] = gba_mem_read8(cpu->mem, address);
-        else
-            cpu->regs[rd] = gba_mem_read32(cpu->mem, address);
+        } else {
+            uint32_t aligned = address & ~3u;
+            uint32_t data = gba_mem_read32(cpu->mem, aligned);
+            int rotate = (int)(address & 3) * 8;
+            if (rotate)
+                data = (data >> rotate) | (data << (32 - rotate));
+            cpu->regs[rd] = data;
+        }
     } else {
         if (byte)
             gba_mem_write8(cpu->mem, address, (uint8_t)(cpu->regs[rd] & 0xFF));
@@ -570,10 +594,16 @@ static int format11_sp_relative(GBACPU *cpu, uint16_t instruction) {
     uint32_t imm8 = instruction & 0xFF;
     uint32_t address = (cpu->regs[REG_SP] + (imm8 * 4)) & MASK_32;
 
-    if (load)
-        cpu->regs[rd] = gba_mem_read32(cpu->mem, address);
-    else
+    if (load) {
+        uint32_t aligned = address & ~3u;
+        uint32_t data = gba_mem_read32(cpu->mem, aligned);
+        int rotate = (int)(address & 3) * 8;
+        if (rotate)
+            data = (data >> rotate) | (data << (32 - rotate));
+        cpu->regs[rd] = data;
+    } else {
         gba_mem_write32(cpu->mem, address, cpu->regs[rd]);
+    }
 
     return 3;
 }
@@ -635,6 +665,7 @@ static int format14_push_pop(GBACPU *cpu, uint16_t instruction) {
         }
         if (pc_lr) {
             cpu->regs[REG_PC] = gba_mem_read32(cpu->mem, address) & ~1u;
+            cpu->branched = 1;
             address = (address + 4) & MASK_32;
         }
         cpu->regs[REG_SP] = address;
@@ -705,6 +736,7 @@ static int format16_conditional_branch(GBACPU *cpu, uint16_t instruction) {
     if (check_condition(cpu->cpsr, cond)) {
         int32_t offset = (int32_t)sign_extend(offset8, 8) << 1;
         cpu->regs[REG_PC] = (cpu->regs[REG_PC] + offset) & MASK_32;
+        cpu->branched = 1;
         return 3;
     }
 
@@ -729,6 +761,7 @@ static int format17_swi(GBACPU *cpu, uint16_t instruction) {
         cpu->cpsr |= CPSR_I;
         cpu->cpsr &= ~CPSR_T;
         cpu->regs[REG_PC] = VECTOR_SWI;
+        cpu->branched = 1;
     } else {
         /* HLE BIOS */
         cpu->spsr[bank] = cpu->cpsr;
@@ -737,6 +770,7 @@ static int format17_swi(GBACPU *cpu, uint16_t instruction) {
         cpu->cpsr |= CPSR_I;
         cpu->cpsr &= ~CPSR_T;
         gba_hle_swi(cpu, comment);
+        cpu->branched = 1;
     }
 
     return 3;
@@ -751,6 +785,7 @@ static int format18_unconditional_branch(GBACPU *cpu, uint16_t instruction) {
     int32_t offset = (int32_t)sign_extend(offset11, 11) << 1;
 
     cpu->regs[REG_PC] = (cpu->regs[REG_PC] + offset) & MASK_32;
+    cpu->branched = 1;
 
     return 3;
 }
@@ -773,6 +808,7 @@ static int format19_long_branch(GBACPU *cpu, uint16_t instruction) {
         uint32_t temp = (cpu->regs[REG_LR] + addr_offset) & MASK_32;
         cpu->regs[REG_LR] = ((cpu->regs[REG_PC] - 2) | 1) & MASK_32;
         cpu->regs[REG_PC] = temp;
+        cpu->branched = 1;
     }
 
     return 3;

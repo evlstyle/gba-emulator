@@ -54,6 +54,7 @@ cdef extern from "c_core/gba_core.h":
     void gba_mem_write32(GBAMemory *mem, uint32_t addr, uint32_t val)
 
     void gba_cpu_init(GBACPU *cpu, GBAMemory *mem)
+    void gba_install_bios_stubs(GBAMemory *mem)
     int gba_cpu_step(GBACPU *cpu)
     void gba_cpu_check_interrupts(GBACPU *cpu)
     void gba_cpu_switch_mode(GBACPU *cpu, uint32_t new_mode)
@@ -80,6 +81,7 @@ cdef class CMemory:
 
     def __cinit__(self):
         gba_mem_init(&self._mem)
+        gba_install_bios_stubs(&self._mem)
         self._mem.io_write_cb = _io_write_callback
         self._mem.io_write_ctx = <void*>self
         self.dma = None
@@ -132,6 +134,10 @@ cdef class CMemory:
 
     cpdef write_word(self, unsigned int addr, unsigned int val):
         gba_mem_write32(&self._mem, addr, <uint32_t>val)
+
+    cpdef io_write_raw16(self, unsigned int offset, unsigned int val):
+        """Write to IO register without triggering callbacks."""
+        io_write16_raw(&self._mem, offset, <uint16_t>val)
 
     # ── Direct pointer access (for PPU C-speed reads) ─────────────────
     cdef uint8_t* get_vram(self):

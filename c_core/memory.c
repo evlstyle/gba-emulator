@@ -6,6 +6,7 @@
  */
 
 #include "gba_core.h"
+#include <stdio.h>
 
 /* ====================================================================
  * Internal helpers
@@ -164,12 +165,23 @@ void gba_mem_init(GBAMemory *mem) {
     memset(mem->palette, 0, PALETTE_SIZE);
     memset(mem->vram, 0, VRAM_SIZE);
     memset(mem->oam, 0, OAM_SIZE);
-    memset(mem->sram, 0, SRAM_SIZE);
+    memset(mem->sram, 0xFF, SRAM_SIZE); /* Flash: erased state = 0xFF */
     mem->rom = NULL;
     mem->rom_size = 0;
     mem->io_write_cb = NULL;
     mem->io_write_ctx = NULL;
     mem->cpu = NULL;
+
+    /* Flash emulation: Sanyo LE26FV10N1TS-28 (used by many games including Sonic) */
+    mem->flash_mode = 0;
+    mem->flash_cmd_step = 0;
+    mem->flash_bank = 0;
+    mem->flash_mfr = 0x62;  /* Sanyo */
+    mem->flash_dev = 0x13;  /* 64KB */
+
+    /* KEYINPUT (0x04000130): active-low, all buttons released = 0x03FF */
+    mem->io[0x130] = 0xFF;
+    mem->io[0x131] = 0x03;
 }
 
 void gba_mem_free(GBAMemory *mem) {
@@ -200,12 +212,30 @@ void gba_mem_load_bios(GBAMemory *mem, const uint8_t *data, uint32_t size) {
 
 /* ---- Reads ---- */
 
+/* Flash read handler for 0x0E region */
+static uint8_t flash_read8(GBAMemory *mem, uint32_t addr) {
+    uint32_t offset = addr & 0xFFFF;
+    if (mem->flash_mode == 1) {
+        /* ID mode: return manufacturer/device ID */
+        if (offset == 0) return mem->flash_mfr;
+        if (offset == 1) return mem->flash_dev;
+        return 0;
+    }
+    return mem->sram[(mem->flash_bank * 0x10000 + offset) & (SRAM_SIZE - 1)];
+}
+
 uint8_t gba_mem_read8(GBAMemory *mem, uint32_t addr) {
     uint32_t offset;
+    uint32_t page = (addr >> 24) & 0xFF;
 
     if (is_io_page(addr)) {
         offset = addr & (IO_SIZE - 1);
         return mem->io[offset];
+    }
+
+    /* Flash/SRAM region */
+    if (page == 0x0E || page == 0x0F) {
+        return flash_read8(mem, addr);
     }
 
     uint8_t *region = resolve_region(mem, addr, &offset);
@@ -249,8 +279,89 @@ uint32_t gba_mem_read32(GBAMemory *mem, uint32_t addr) {
 
 /* ---- Writes ---- */
 
+/* Flash write handler for 0x0E region */
+static void flash_write8(GBAMemory *mem, uint32_t addr, uint8_t val) {
+    uint32_t offset = addr & 0xFFFF;
+
+    /* Single byte write mode */
+    if (mem->flash_mode == 3) {
+        mem->sram[(mem->flash_bank * 0x10000 + offset) & (SRAM_SIZE - 1)] = val;
+        mem->flash_mode = 0;
+        mem->flash_cmd_step = 0;
+        return;
+    }
+
+    /* Bank switch mode */
+    if (mem->flash_mode == 4 && offset == 0x0000) {
+        mem->flash_bank = val & 1;
+        mem->flash_mode = 0;
+        mem->flash_cmd_step = 0;
+        return;
+    }
+
+    /* Command sequence detection */
+    if (offset == 0x5555 && mem->flash_cmd_step == 0 && val == 0xAA) {
+        mem->flash_cmd_step = 1;
+        return;
+    }
+    if (offset == 0x2AAA && mem->flash_cmd_step == 1 && val == 0x55) {
+        mem->flash_cmd_step = 2;
+        return;
+    }
+    if (offset == 0x5555 && mem->flash_cmd_step == 2) {
+        /* Execute command */
+        switch (val) {
+        case 0x90: /* Enter ID mode */
+            mem->flash_mode = 1;
+            break;
+        case 0xF0: /* Exit ID mode / reset */
+            mem->flash_mode = 0;
+            break;
+        case 0x80: /* Erase prepare */
+            mem->flash_mode = 2;
+            break;
+        case 0x10: /* Erase entire chip (after 0x80 prepare) */
+            if (mem->flash_mode == 2) {
+                memset(mem->sram, 0xFF, SRAM_SIZE);
+                mem->flash_mode = 0;
+            }
+            break;
+        case 0xA0: /* Write single byte */
+            mem->flash_mode = 3;
+            break;
+        case 0xB0: /* Bank switch (128KB flash) */
+            mem->flash_mode = 4;
+            break;
+        default:
+            mem->flash_mode = 0;
+            break;
+        }
+        mem->flash_cmd_step = 0;
+        return;
+    }
+
+    /* Sector erase (4KB sectors, command sent to sector base after erase prepare) */
+    if (mem->flash_mode == 2 && mem->flash_cmd_step == 2 && val == 0x30) {
+        uint32_t sector_base = (mem->flash_bank * 0x10000 + (offset & 0xF000)) & (SRAM_SIZE - 1);
+        memset(&mem->sram[sector_base], 0xFF, 0x1000);
+        mem->flash_mode = 0;
+        mem->flash_cmd_step = 0;
+        return;
+    }
+
+    /* Direct 0xF0 reset (can be sent without command sequence) */
+    if (val == 0xF0) {
+        mem->flash_mode = 0;
+        mem->flash_cmd_step = 0;
+        return;
+    }
+
+    mem->flash_cmd_step = 0;
+}
+
 void gba_mem_write8(GBAMemory *mem, uint32_t addr, uint8_t val) {
     uint32_t offset;
+    uint32_t page = (addr >> 24) & 0xFF;
 
     if (is_io_page(addr)) {
         offset = addr & (IO_SIZE - 1);
@@ -260,6 +371,12 @@ void gba_mem_write8(GBAMemory *mem, uint32_t addr, uint8_t val) {
 
     if (is_rom_page(addr))
         return;
+
+    /* Flash/SRAM region */
+    if (page == 0x0E || page == 0x0F) {
+        flash_write8(mem, addr, val);
+        return;
+    }
 
     uint8_t *region = resolve_region(mem, addr, &offset);
     if (region == NULL || offset == (uint32_t)-1)

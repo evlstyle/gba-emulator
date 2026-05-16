@@ -21,6 +21,11 @@ _C_CORE_SOURCES = [
 
 # Pure-Cython modules (no C core dependency)
 _CYTHON_MODULES = [
+    "gba.memory",
+    "gba.cpu",
+    "gba.arm",
+    "gba.thumb",
+    "gba.bios",
     "gba.io_registers",
     "gba.dma",
     "gba.timers",
@@ -55,5 +60,6 @@ if USE_CYTHON:
     )
 
 setup(
+    packages=["gba"],
     ext_modules=extensions,
 )

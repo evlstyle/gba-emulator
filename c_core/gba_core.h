@@ -99,6 +99,13 @@ typedef struct GBAMemory {
     uint8_t *rom;
     uint32_t rom_size;
 
+    /* Flash emulation state */
+    int flash_mode;       /* 0=normal, 1=id_mode, 2=erase, 3=write_byte, 4=bank_switch */
+    int flash_cmd_step;   /* command sequence step (0, 1, 2) */
+    int flash_bank;       /* current 64KB bank (0 or 1 for 128KB flash) */
+    uint8_t flash_mfr;    /* manufacturer ID */
+    uint8_t flash_dev;    /* device ID */
+
     /* Callback for special IO writes (DMA control, timer control) */
     io_write_cb_t io_write_cb;
     void *io_write_ctx;
@@ -121,6 +128,7 @@ typedef struct GBACPU {
 
     int halted;
     int cycles;
+    int branched;  /* set by instruction handlers when PC is explicitly modified */
 
     GBAMemory *mem;
 } GBACPU;
@@ -195,6 +203,7 @@ void     gba_mem_write32(GBAMemory *mem, uint32_t addr, uint32_t val);
  * Function declarations — CPU
  * ==================================================================== */
 void gba_cpu_init(GBACPU *cpu, GBAMemory *mem);
+void gba_install_bios_stubs(GBAMemory *mem);
 int  gba_cpu_step(GBACPU *cpu);
 void gba_cpu_check_interrupts(GBACPU *cpu);
 void gba_cpu_switch_mode(GBACPU *cpu, uint32_t new_mode);

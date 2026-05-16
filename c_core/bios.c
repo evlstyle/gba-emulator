@@ -7,6 +7,7 @@
 
 #include "gba_core.h"
 #include <math.h>
+#include <stdio.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -38,9 +39,14 @@ static void lz77_decompress(GBACPU *cpu, int use_16bit);
 void gba_hle_swi(GBACPU *cpu, int swi_num) {
     uint32_t return_addr, saved_cpsr, target_mode;
 
+    /* SoftReset is special — it sets its own CPU state and doesn't return */
+    if (swi_num == 0x00) {
+        swi_soft_reset(cpu);
+        return;
+    }
+
     /* Dispatch to handler */
     switch (swi_num) {
-        case 0x00: swi_soft_reset(cpu);          break;
         case 0x01: swi_register_ram_reset(cpu);  break;
         case 0x02: swi_halt(cpu);                break;
         case 0x04: swi_intr_wait(cpu);           break;
@@ -90,7 +96,7 @@ static void swi_register_ram_reset(GBACPU *cpu) {
     GBAMemory *mem = cpu->mem;
 
     if (flags & 0x01) memset(mem->ewram, 0, EWRAM_SIZE);
-    if (flags & 0x02) memset(mem->iwram, 0, 0x7E00);
+    if (flags & 0x02) memset(mem->iwram, 0, IWRAM_SIZE - 0x200); /* preserve top 0x200 for stack */
     if (flags & 0x04) memset(mem->palette, 0, PALETTE_SIZE);
     if (flags & 0x08) memset(mem->vram, 0, VRAM_SIZE);
     if (flags & 0x10) memset(mem->oam, 0, OAM_SIZE);
@@ -213,8 +219,8 @@ static void swi_cpu_set(GBACPU *cpu) {
     uint32_t dst  = cpu->regs[1];
     uint32_t ctrl = cpu->regs[2];
     uint32_t count = ctrl & 0x1FFFFF;
-    int is_fill  = (ctrl >> 24) & 1;
-    int is_32bit = (ctrl >> 26) & 1;
+    int is_fill  = (ctrl >> 26) & 1;
+    int is_32bit = (ctrl >> 24) & 1;
     uint32_t val, i;
     GBAMemory *mem = cpu->mem;
 

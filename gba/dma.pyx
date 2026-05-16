@@ -58,6 +58,7 @@ cdef class DMA:
     cpdef write_control(self, int channel, unsigned int value, unsigned int old_value):
         """Called when a DMA channel's CNT_H is written."""
         cdef unsigned int old_enable, new_enable
+        cdef unsigned int base_offset
 
         ch = self.channels[channel]
         ch.control = value
@@ -65,7 +66,14 @@ cdef class DMA:
         new_enable = (value >> 15) & 1
 
         if new_enable and not old_enable:
-            # 0→1 transition: latch registers
+            # 0→1 transition: read SAD/DAD/CNT_L from IO registers
+            base_offset = 0x0B0 + channel * 12
+            if self.memory is not None:
+                ch.sad = self.memory.read32(0x04000000 + base_offset)
+                ch.dad = self.memory.read32(0x04000000 + base_offset + 4)
+                ch.count = self.memory.read16(0x04000000 + base_offset + 8)
+
+            # Latch registers
             ch.internal_sad = ch.sad
             ch.internal_dad = ch.dad
             ch.internal_count = ch.count if ch.count != 0 else _MAX_COUNTS[channel]
@@ -109,6 +117,7 @@ cdef class DMA:
         cdef unsigned int src, dst, count, val
         cdef int src_step, dst_step
         cdef bint word32, repeat, irq
+        cdef unsigned int cnt_h_offset
 
         if self.memory is None:
             return
@@ -153,6 +162,11 @@ cdef class DMA:
         else:
             ch.enabled = False
             ch.control &= ~(1 << 15)
+            # Clear enable bit in IO memory so next write detects 0→1 transition
+            if self.memory is not None:
+                cnt_h_offset = 0x0B0 + channel * 12 + 10
+                self.memory.io_write_raw16(cnt_h_offset,
+                                           ch.control & 0xFFFF)
 
         if irq and self.io is not None:
             self.io.request_interrupt(_IRQ_FLAGS[channel])

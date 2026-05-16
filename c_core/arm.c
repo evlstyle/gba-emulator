@@ -107,14 +107,39 @@ static inline uint32_t decode_operand2(GBACPU *cpu, uint32_t instruction,
     int is_register_shift = (instruction >> 4) & 1;
     int shift_amount;
 
+    uint32_t value = cpu->regs[rm_idx];
+
     if (is_register_shift) {
         uint32_t rs_idx = (instruction >> 8) & 0xF;
         shift_amount = (int)(cpu->regs[rs_idx] & 0xFF);
+        /* Register-specified shift: amount=0 means no shift, carry = old C */
+        if (shift_amount == 0) {
+            *shifter_carry = (cpu->cpsr >> 29) & 1;
+            return value;
+        }
     } else {
         shift_amount = (int)((instruction >> 7) & 0x1F);
+        /* Immediate-encoded shift: amount=0 has special meanings */
+        if (shift_amount == 0) {
+            switch (shift_type) {
+                case 0: /* LSL #0 → identity, carry = old C */
+                    *shifter_carry = (cpu->cpsr >> 29) & 1;
+                    return value;
+                case 1: /* LSR #0 → LSR #32 */
+                    *shifter_carry = (value >> 31) & 1;
+                    return 0;
+                case 2: /* ASR #0 → ASR #32 */
+                    *shifter_carry = (value >> 31) & 1;
+                    return (value & 0x80000000) ? 0xFFFFFFFF : 0;
+                case 3: /* ROR #0 → RRX (rotate right extended) */
+                {
+                    int old_c = (cpu->cpsr >> 29) & 1;
+                    *shifter_carry = value & 1;
+                    return ((uint32_t)old_c << 31) | (value >> 1);
+                }
+            }
+        }
     }
-
-    uint32_t value = cpu->regs[rm_idx];
 
     switch (shift_type) {
         case 0: return shift_lsl(value, shift_amount, shifter_carry);
@@ -235,7 +260,12 @@ static int do_data_processing(GBACPU *cpu, uint32_t instruction) {
         if (rd_idx == REG_PC) {
             if ((cpu->cpsr & 0x1F) != MODE_USR) {
                 uint32_t mode = cpu->cpsr & 0x1F;
-                cpu->cpsr = cpu->spsr[gba_mode_bank(mode)];
+                uint32_t new_cpsr = cpu->spsr[gba_mode_bank(mode)];
+                uint32_t new_mode = new_cpsr & 0x1F;
+                /* Must switch modes BEFORE setting CPSR to properly bank SP/LR */
+                if (new_mode != mode)
+                    gba_cpu_switch_mode(cpu, new_mode);
+                cpu->cpsr = new_cpsr;
             }
         } else {
             uint32_t cpsr = cpu->cpsr & 0x0FFFFFFF;
@@ -247,8 +277,10 @@ static int do_data_processing(GBACPU *cpu, uint32_t instruction) {
         }
     }
 
-    if (write_result && rd_idx == REG_PC)
+    if (write_result && rd_idx == REG_PC) {
+        cpu->branched = 1;
         return 3;
+    }
 
     return 1;
 }
@@ -384,11 +416,26 @@ static int do_single_transfer(GBACPU *cpu, uint32_t instruction) {
         int      shift_amount = (int)((instruction >> 7) & 0x1F);
         uint32_t value       = cpu->regs[rm_idx];
 
-        switch (shift_type) {
-        case 0: offset = shift_lsl(value, shift_amount, &dummy_carry); break;
-        case 1: offset = shift_lsr(value, shift_amount, &dummy_carry); break;
-        case 2: offset = shift_asr(value, shift_amount, &dummy_carry); break;
-        default: offset = shift_ror(value, shift_amount, &dummy_carry); break;
+        /* Handle immediate shift_amount=0 special cases (same as decode_operand2) */
+        if (shift_amount == 0) {
+            switch (shift_type) {
+            case 0: offset = value; break;  /* LSL #0 → identity */
+            case 1: offset = 0; break;       /* LSR #0 → LSR #32 */
+            case 2: offset = (value & 0x80000000) ? 0xFFFFFFFF : 0; break; /* ASR #0 → ASR #32 */
+            case 3: /* ROR #0 → RRX */
+            {
+                int old_c = (cpu->cpsr >> 29) & 1;
+                offset = ((uint32_t)old_c << 31) | (value >> 1);
+                break;
+            }
+            }
+        } else {
+            switch (shift_type) {
+            case 0: offset = shift_lsl(value, shift_amount, &dummy_carry); break;
+            case 1: offset = shift_lsr(value, shift_amount, &dummy_carry); break;
+            case 2: offset = shift_asr(value, shift_amount, &dummy_carry); break;
+            default: offset = shift_ror(value, shift_amount, &dummy_carry); break;
+            }
         }
     } else {
         offset = instruction & 0xFFF;
@@ -406,7 +453,12 @@ static int do_single_transfer(GBACPU *cpu, uint32_t instruction) {
         if (byte_transfer) {
             data = gba_mem_read8(cpu->mem, address);
         } else {
-            data = gba_mem_read32(cpu->mem, address & ~3u);
+            /* ARM7TDMI: unaligned LDR does aligned read + rotate */
+            uint32_t aligned = address & ~3u;
+            data = gba_mem_read32(cpu->mem, aligned);
+            int rotate = (int)(address & 3) * 8;
+            if (rotate)
+                data = (data >> rotate) | (data << (32 - rotate));
         }
         cpu->regs[rd_idx] = data;
 
@@ -417,6 +469,7 @@ static int do_single_transfer(GBACPU *cpu, uint32_t instruction) {
             } else {
                 cpu->regs[REG_PC] = data & ~3u;
             }
+            cpu->branched = 1;
         }
     } else {
         uint32_t data = cpu->regs[rd_idx];
@@ -523,6 +576,15 @@ static int do_block_transfer(GBACPU *cpu, uint32_t instruction) {
     if (!up)
         address = (base - (uint32_t)reg_count * 4) & MASK_32;
 
+    /*
+     * For decrement modes, we iterate ascending from the lowest address.
+     * The pre/post indexing must be inverted because the original pre/post
+     * refers to decrementing (going down), but our loop goes up.
+     *   STMDB (down, pre=1) → ascending with post-index (effective_pre=0)
+     *   STMDA (down, pre=0) → ascending with pre-index  (effective_pre=1)
+     */
+    int effective_pre = up ? pre_index : !pre_index;
+
     /* S-bit with user-mode transfer (not LDM with PC in list) */
     uint32_t original_mode = 0;
     int mode_switched = 0;
@@ -534,7 +596,7 @@ static int do_block_transfer(GBACPU *cpu, uint32_t instruction) {
 
     for (int i = 0; i < 16; i++) {
         if (reg_list & (1u << i)) {
-            if (pre_index)
+            if (effective_pre)
                 address = (address + 4) & MASK_32;
 
             if (load) {
@@ -543,7 +605,7 @@ static int do_block_transfer(GBACPU *cpu, uint32_t instruction) {
                 gba_mem_write32(cpu->mem, address & ~3u, cpu->regs[i]);
             }
 
-            if (!pre_index)
+            if (!effective_pre)
                 address = (address + 4) & MASK_32;
         }
     }
@@ -553,10 +615,17 @@ static int do_block_transfer(GBACPU *cpu, uint32_t instruction) {
 
     /* S-bit with LDM and PC in list: restore CPSR from SPSR */
     if (s_bit && load && (reg_list & (1 << REG_PC))) {
+        cpu->branched = 1;
         if ((cpu->cpsr & 0x1F) != MODE_USR) {
             uint32_t mode = cpu->cpsr & 0x1F;
-            cpu->cpsr = cpu->spsr[gba_mode_bank(mode)];
+            uint32_t new_cpsr = cpu->spsr[gba_mode_bank(mode)];
+            uint32_t new_mode = new_cpsr & 0x1F;
+            if (new_mode != mode)
+                gba_cpu_switch_mode(cpu, new_mode);
+            cpu->cpsr = new_cpsr;
         }
+    } else if (load && (reg_list & (1 << REG_PC))) {
+        cpu->branched = 1;
     }
 
     if (writeback) {
@@ -588,6 +657,7 @@ static int do_branch(GBACPU *cpu, uint32_t instruction) {
         cpu->regs[REG_LR] = (cpu->regs[REG_PC] - 4) & MASK_32;
 
     cpu->regs[REG_PC] = (uint32_t)(((int64_t)cpu->regs[REG_PC] + offset) & MASK_32);
+    cpu->branched = 1;
 
     return 3;
 }
@@ -607,6 +677,7 @@ static int do_branch_exchange(GBACPU *cpu, uint32_t instruction) {
         cpu->cpsr &= ~CPSR_T;
         cpu->regs[REG_PC] = addr & ~3u;
     }
+    cpu->branched = 1;
 
     return 3;
 }
@@ -628,6 +699,7 @@ static int do_swi(GBACPU *cpu, uint32_t instruction) {
         cpu->cpsr |= CPSR_I;
         cpu->cpsr &= ~CPSR_T;
         cpu->regs[REG_PC] = VECTOR_SWI;
+        cpu->branched = 1;
     } else {
         /* HLE BIOS path */
         if ((cpu->cpsr & 0x1F) != MODE_SVC)
@@ -637,6 +709,7 @@ static int do_swi(GBACPU *cpu, uint32_t instruction) {
         cpu->cpsr |= CPSR_I;
         cpu->cpsr &= ~CPSR_T;
         gba_hle_swi(cpu, (int)comment);
+        cpu->branched = 1;
     }
 
     return 3;
@@ -705,7 +778,15 @@ static int do_msr(GBACPU *cpu, uint32_t instruction) {
             cpu->spsr[bank] = (cpu->spsr[bank] & ~mask) | (value & mask);
         }
     } else {
-        cpu->cpsr = (cpu->cpsr & ~mask) | (value & mask);
+        uint32_t old_mode = cpu->cpsr & 0x1F;
+        uint32_t new_cpsr = (cpu->cpsr & ~mask) | (value & mask);
+        uint32_t new_mode = new_cpsr & 0x1F;
+
+        /* If mode bits are changing, properly bank SP/LR */
+        if ((mask & 0x1F) && new_mode != old_mode) {
+            gba_cpu_switch_mode(cpu, new_mode);
+        }
+        cpu->cpsr = new_cpsr;
     }
 
     return 1;
@@ -796,6 +877,7 @@ int gba_execute_arm(GBACPU *cpu, uint32_t instruction) {
     cpu->cpsr |= CPSR_I;
     cpu->cpsr &= ~CPSR_T;
     cpu->regs[REG_PC] = VECTOR_UND;
+    cpu->branched = 1;
 
     return 1;
 }

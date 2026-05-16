@@ -102,6 +102,12 @@ cdef class Timers:
             # Cascade to next timer
             if timer_id < 3 and overflows > 0:
                 self._cascade_tick(timer_id + 1, overflows)
+        else:
+            tm.counter = new_val
+
+        # Write counter back to IO so game reads see current value
+        if self.io is not None:
+            self.io.io_write_raw16(0x100 + timer_id * 4, tm.counter & 0xFFFF)
 
     cdef int _handle_overflow(self, int timer_id, unsigned int raw_value):
         """Process overflows, returns the number of overflow events."""
@@ -141,3 +147,7 @@ cdef class Timers:
                 self._cascade_tick(timer_id + 1, overflows)
         else:
             tm.counter = new_val
+
+        # Write counter back to IO
+        if self.io is not None:
+            self.io.io_write_raw16(0x100 + timer_id * 4, tm.counter & 0xFFFF)
