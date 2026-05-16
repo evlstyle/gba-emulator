@@ -432,17 +432,32 @@ def _do_branch_exchange(cpu: 'CPU', instruction: int) -> int:
 
 
 def _do_swi(cpu: 'CPU', instruction: int) -> int:
-    """Execute software interrupt (SWI). Returns cycles."""
-    if cpu.mode != MODE_SVC:
-        cpu.spsr[MODE_SVC] = cpu.cpsr
+    """Execute software interrupt (SWI). Uses HLE BIOS if no BIOS loaded."""
+    comment = (instruction >> 16) & 0xFF  # ARM SWI number is bits 23-16
 
-    # LR = address of next instruction = instruction_addr + 4 = PC - 4
-    next_pc = (cpu.registers[PC] - 4) & MASK_32
-    cpu.switch_mode(MODE_SVC)
-    cpu.registers[LR] = next_pc
-    cpu.cpsr |= (1 << CPSR_I_BIT)
-    cpu.cpsr &= ~(1 << CPSR_T_BIT)
-    cpu.registers[PC] = VECTOR_SWI
+    # Check if real BIOS is loaded (non-zero data at vector)
+    if cpu.memory.read32(VECTOR_SWI) != 0:
+        # Real BIOS path
+        if cpu.mode != MODE_SVC:
+            cpu.spsr[MODE_SVC] = cpu.cpsr
+        next_pc = (cpu.registers[PC] - 4) & MASK_32
+        cpu.switch_mode(MODE_SVC)
+        cpu.registers[LR] = next_pc
+        cpu.cpsr |= (1 << CPSR_I_BIT)
+        cpu.cpsr &= ~(1 << CPSR_T_BIT)
+        cpu.registers[PC] = VECTOR_SWI
+    else:
+        # HLE BIOS — handle in Python
+        from gba.bios import handle_swi
+        # SWI enters SVC mode with saved state
+        if cpu.mode != MODE_SVC:
+            cpu.spsr[MODE_SVC] = cpu.cpsr
+        next_pc = (cpu.registers[PC] - 4) & MASK_32
+        cpu.switch_mode(MODE_SVC)
+        cpu.registers[LR] = next_pc
+        cpu.cpsr |= (1 << CPSR_I_BIT)
+        cpu.cpsr &= ~(1 << CPSR_T_BIT)
+        handle_swi(cpu, comment)
 
     return 3
 

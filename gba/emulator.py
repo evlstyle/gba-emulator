@@ -50,10 +50,18 @@ class Emulator:
         self.memory.load_rom(rom_data)
 
     def load_bios(self, bios_path: str) -> None:
-        """Optionally load a GBA BIOS image."""
+        """Load a GBA BIOS image. Must be called before load_rom or run_frame.
+
+        When a BIOS is present the CPU boots from address 0x00000000
+        (the BIOS entry point) instead of jumping straight to the ROM.
+        """
         with open(bios_path, "rb") as f:
             bios_data = f.read()
         self.memory.load_bios(bios_data)
+        # Boot from BIOS reset vector instead of ROM
+        from gba.constants import MODE_SVC, CPSR_I_BIT, CPSR_F_BIT
+        self.cpu.registers[15] = 0x00000000
+        self.cpu.cpsr = MODE_SVC | (1 << CPSR_I_BIT) | (1 << CPSR_F_BIT)
 
     # ------------------------------------------------------------------
     # Frame loop

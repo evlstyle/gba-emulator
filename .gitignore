@@ -7,3 +7,6 @@ dist/
 .pytest_cache/
 *.gba
 *.sav
+*.BIN
+*.bin
+.DS_Store

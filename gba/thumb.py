@@ -523,15 +523,28 @@ def _format16_conditional_branch(cpu: 'CPU', instruction: int) -> int:
 
 def _format17_swi(cpu: 'CPU', instruction: int) -> int:
     """Format 17: Software interrupt."""
-    cpu.spsr[MODE_SVC] = cpu.cpsr
+    comment = instruction & 0xFF  # Thumb SWI number is bits 0-7
 
-    # LR = address of next instruction = instruction_addr + 2 = PC - 2
-    next_pc = (cpu.registers[PC] - 2) & MASK_32
-    cpu.switch_mode(MODE_SVC)
-    cpu.registers[LR] = next_pc
-    cpu.cpsr |= (1 << CPSR_I_BIT)
-    cpu.cpsr &= ~(1 << CPSR_T_BIT)
-    cpu.registers[PC] = VECTOR_SWI
+    # Check if real BIOS is loaded (non-zero data at vector)
+    if cpu.memory.read32(VECTOR_SWI) != 0:
+        # Real BIOS path
+        cpu.spsr[MODE_SVC] = cpu.cpsr
+        next_pc = (cpu.registers[PC] - 2) & MASK_32
+        cpu.switch_mode(MODE_SVC)
+        cpu.registers[LR] = next_pc
+        cpu.cpsr |= (1 << CPSR_I_BIT)
+        cpu.cpsr &= ~(1 << CPSR_T_BIT)
+        cpu.registers[PC] = VECTOR_SWI
+    else:
+        # HLE BIOS — handle in Python
+        from gba.bios import handle_swi
+        cpu.spsr[MODE_SVC] = cpu.cpsr
+        next_pc = (cpu.registers[PC] - 2) & MASK_32
+        cpu.switch_mode(MODE_SVC)
+        cpu.registers[LR] = next_pc
+        cpu.cpsr |= (1 << CPSR_I_BIT)
+        cpu.cpsr &= ~(1 << CPSR_T_BIT)
+        handle_swi(cpu, comment)
 
     return 3
 

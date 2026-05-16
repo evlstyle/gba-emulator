@@ -261,22 +261,35 @@ class CPU:
         self.spsr[MODE_IRQ] = self.cpsr
 
         # LR_irq = address of next instruction + 4
-        # At this point PC points to the next instruction to execute
         lr_val = (self.registers[PC] + 4) & MASK_32
 
-        # Switch to IRQ mode
-        self.switch_mode(MODE_IRQ)
-        self.registers[LR] = lr_val
-
-        # Disable IRQs, switch to ARM mode
-        self.cpsr |= 1 << CPSR_I_BIT
-        self.cpsr &= ~(1 << CPSR_T_BIT)
-
-        # Jump to IRQ vector
-        self.registers[PC] = VECTOR_IRQ
-
-        # Un-halt
+        # Un-halt first (before any mode switching)
         self.halted = False
+
+        # Check if there's real BIOS code at the IRQ vector
+        if self.memory.read32(VECTOR_IRQ) != 0:
+            # Real BIOS — jump to IRQ vector
+            self.switch_mode(MODE_IRQ)
+            self.registers[LR] = lr_val
+            self.cpsr |= 1 << CPSR_I_BIT
+            self.cpsr &= ~(1 << CPSR_T_BIT)
+            self.registers[PC] = VECTOR_IRQ
+        else:
+            # HLE IRQ: emulate what the BIOS IRQ handler does
+            #  1. Call user IRQ handler at address stored in [0x03FFFFFC]
+            #  2. Acknowledge IF bits that matched IE
+            #  3. Return to interrupted code
+            if self.io is not None:
+                ie = self.io.read16(0x200)
+                if_ = self.io.read16(0x202)
+                fired = ie & if_
+                # Acknowledge fired interrupts (write 1s to IF to clear)
+                self.io.write16(0x202, fired)
+                # Also set the BIOS IRQ flags at 0x03FFFFF8 (used by IntrWait)
+                bios_if_addr = 0x03FFFFF8
+                old_bios_if = self.memory.read16(bios_if_addr)
+                self.memory.write16(bios_if_addr, old_bios_if | fired)
+            # Don't change mode/PC — just acknowledge and continue
 
     # ─── Shift operations ────────────────────────────────────────────────
 
