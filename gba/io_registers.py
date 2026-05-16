@@ -217,3 +217,11 @@ class IoRegisters:
         # Split into two 16-bit writes to reuse side-effect logic
         self.write16(offset, val & 0xFFFF)
         self.write16(offset + 2, (val >> 16) & 0xFFFF)
+
+    # Aliases used by CPU for interrupt checks
+    read_byte = read8
+    read_halfword = read16
+    read_word = read32
+    write_byte = write8
+    write_halfword = write16
+    write_word = write32

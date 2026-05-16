@@ -151,3 +151,11 @@ class Memory:
         if 0x08 <= page <= 0x0D:
             return
         region[offset:offset + 4] = val.to_bytes(4, byteorder='little')
+
+    # Aliases used by CPU/ARM/Thumb decoders
+    read_byte = read8
+    read_halfword = read16
+    read_word = read32
+    write_byte = write8
+    write_halfword = write16
+    write_word = write32
