@@ -45,6 +45,9 @@ cdef class APU:
     cdef short sample_buffer[MAX_FRAME_SAMPLES * 2]
     cdef int sample_count
 
+    # Low-pass filter state (simple single-pole IIR)
+    cdef double lpf_left, lpf_right
+
     # References to other subsystems
     cdef public object memory   # CMemory — for reading SOUNDCNT registers
     cdef public object dma      # DMA controller — for FIFO refill requests
@@ -65,6 +68,8 @@ cdef class APU:
         self.current_sample_b = 0
         self.cycle_counter = 0
         self.sample_count = 0
+        self.lpf_left = 0.0
+        self.lpf_right = 0.0
         self.memory = None
         self.dma = None
         self.enabled = True
@@ -177,6 +182,9 @@ cdef class APU:
         cdef unsigned int soundcnt_h, soundcnt_x
         cdef int sample_a, sample_b, left, right, discard
         cdef bint a_left, a_right, b_left, b_right, a_full_vol, b_full_vol
+        # Low-pass filter coefficient: smooths harsh 8-bit PCM transitions
+        # Lower alpha = more smoothing. ~0.4 gives a ~2kHz cutoff at 32768Hz
+        cdef double alpha = 0.4
 
         if not self.enabled or self.memory is None:
             self.cycle_counter += cycles
@@ -226,6 +234,12 @@ cdef class APU:
                 left += sample_b
             if b_right:
                 right += sample_b
+
+            # Apply single-pole IIR low-pass filter to smooth harsh 8-bit steps
+            self.lpf_left += alpha * (<double>left - self.lpf_left)
+            self.lpf_right += alpha * (<double>right - self.lpf_right)
+            left = <int>self.lpf_left
+            right = <int>self.lpf_right
 
             # Clamp to int16 range
             if left > 32767:

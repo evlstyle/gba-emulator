@@ -7,16 +7,16 @@ CLI entry point: loads a ROM, opens a pygame window, and runs the main loop.
 import sys
 import argparse
 import traceback
+import threading
+import struct
 
+import numpy as np
 import pygame
 from gba.emulator import Emulator
 
 SCREEN_WIDTH: int = 240
 SCREEN_HEIGHT: int = 160
 AUDIO_SAMPLE_RATE: int = 32768
-AUDIO_BUFFER_SIZE: int = 2048
-# Accumulate ~4 frames of audio before submitting to mixer (~67ms chunks)
-AUDIO_CHUNK_BYTES: int = 4 * 549 * 4  # 4 frames × 549 samples × 4 bytes(stereo int16)
 
 
 def main() -> None:
@@ -29,37 +29,47 @@ def main() -> None:
     parser.add_argument("--no-audio", action="store_true", help="Disable audio")
     args = parser.parse_args()
 
-    # --- Audio setup (before pygame.init) ---
+    # --- Audio setup: try sounddevice for gapless streaming ---
     audio_enabled = not args.no_audio
+    sd_stream = None
+    audio_lock = threading.Lock()
+    audio_ring = bytearray()  # shared ring buffer for streaming
+
     if audio_enabled:
         try:
-            pygame.mixer.pre_init(
-                frequency=AUDIO_SAMPLE_RATE,
-                size=-16,      # signed 16-bit
-                channels=2,    # stereo
-                buffer=AUDIO_BUFFER_SIZE,
+            import sounddevice as sd
+            def _audio_callback(outdata, frames, time_info, status):
+                nonlocal audio_ring
+                need = frames * 4  # stereo int16 = 4 bytes/frame
+                with audio_lock:
+                    if len(audio_ring) >= need:
+                        chunk = bytes(audio_ring[:need])
+                        del audio_ring[:need]
+                    else:
+                        # Underrun — pad with silence
+                        chunk = bytes(audio_ring) + b'\x00' * (need - len(audio_ring))
+                        audio_ring.clear()
+                arr = np.frombuffer(chunk, dtype=np.int16).reshape(-1, 2)
+                outdata[:] = arr
+
+            sd_stream = sd.OutputStream(
+                samplerate=AUDIO_SAMPLE_RATE,
+                channels=2,
+                dtype='int16',
+                blocksize=1024,
+                callback=_audio_callback,
             )
+            sd_stream.start()
         except Exception:
+            sd_stream = None
             audio_enabled = False
 
-    # --- Pygame setup ---
+    # --- Pygame setup (no mixer needed if using sounddevice) ---
     pygame.init()
     scale: int = args.scale
     screen = pygame.display.set_mode((SCREEN_WIDTH * scale, SCREEN_HEIGHT * scale))
     pygame.display.set_caption("PyGBA Emulator")
     clock = pygame.time.Clock()
-
-    # Verify audio actually initialized
-    if audio_enabled:
-        try:
-            mixer_info = pygame.mixer.get_init()
-            if mixer_info is None:
-                audio_enabled = False
-            else:
-                audio_channel = pygame.mixer.Channel(0)
-                audio_accum = bytearray()
-        except Exception:
-            audio_enabled = False
 
     # --- Emulator setup ---
     emu = Emulator()
@@ -68,9 +78,6 @@ def main() -> None:
         emu.load_bios(args.bios)
 
     emu.load_rom(args.rom)
-
-    # Reusable surface for the native-resolution framebuffer
-    gb_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
 
     running = True
     while running:
@@ -94,27 +101,19 @@ def main() -> None:
             pass
 
         # ---- Push audio samples ----
-        if audio_enabled:
+        if audio_enabled and sd_stream is not None:
             try:
                 sample_data = emu.apu.flush_samples()
                 if sample_data:
-                    audio_accum.extend(sample_data)
-
-                # Submit chunks when we have enough accumulated audio
-                while len(audio_accum) >= AUDIO_CHUNK_BYTES:
-                    chunk = bytes(audio_accum[:AUDIO_CHUNK_BYTES])
-                    del audio_accum[:AUDIO_CHUNK_BYTES]
-                    snd = pygame.mixer.Sound(buffer=chunk)
-                    if not audio_channel.get_busy():
-                        audio_channel.play(snd)
-                    elif audio_channel.get_queue() is None:
-                        audio_channel.queue(snd)
-                    else:
-                        # Pipeline full — drop oldest accumulated data to stay near real-time
-                        audio_accum.clear()
-                        break
+                    with audio_lock:
+                        audio_ring.extend(sample_data)
+                        # Cap buffer to ~200ms to prevent drift
+                        max_bytes = AUDIO_SAMPLE_RATE * 4 // 5  # ~200ms
+                        if len(audio_ring) > max_bytes:
+                            excess = len(audio_ring) - max_bytes
+                            del audio_ring[:excess]
             except Exception:
-                pass  # Don't let audio errors break emulation
+                pass
 
         # ---- Render framebuffer ----
         framebuffer = emu.get_framebuffer()
@@ -127,7 +126,6 @@ def main() -> None:
             )
             screen.blit(scaled, (0, 0))
         except Exception:
-            # Framebuffer may not be ready yet — show a black screen
             screen.fill((0, 0, 0))
 
         # ---- Optional FPS overlay ----
@@ -140,6 +138,9 @@ def main() -> None:
         pygame.display.flip()
         clock.tick(60)  # GBA runs at ~59.73 Hz
 
+    if sd_stream is not None:
+        sd_stream.stop()
+        sd_stream.close()
     pygame.quit()
     sys.exit(0)
 
