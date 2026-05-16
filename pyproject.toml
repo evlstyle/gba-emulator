@@ -1,0 +1,20 @@
+[project]
+name = "gba-emulator"
+version = "0.1.0"
+description = "A Game Boy Advance emulator written in Python"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "pygame>=2.5",
+]
+
+[project.scripts]
+pygba = "main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=7.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
