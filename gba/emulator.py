@@ -39,6 +39,10 @@ class Emulator:
         self.timers.io = self.io
         self.cpu.io = self.io
 
+        # Frame skip: 0 = no skip, N = render every Nth frame
+        self.frame_skip = 0
+        self._frame_count = 0
+
     # ------------------------------------------------------------------
     # ROM / BIOS loading
     # ------------------------------------------------------------------
@@ -74,26 +78,34 @@ class Emulator:
         """
         frame_complete = False
 
+        # Cache attribute lookups in local variables for the tight loop
+        cpu = self.cpu
+        timers = self.timers
+        ppu = self.ppu
+        io = self.io
+        input_dev = self.input
+        keyinput_offset = _KEYINPUT_OFFSET
+
         while not frame_complete:
             # --- CPU ---
-            if not self.cpu.halted:
-                cycles = self.cpu.step()
+            if not cpu.halted:
+                cycles = cpu.step()
             else:
-                # CPU is halted (SWI 0x02 / HALT); tick forward minimally
                 cycles = 1
 
             # --- Timers ---
-            self.timers.tick(cycles)
+            timers.tick(cycles)
 
             # --- PPU (scanline-based) ---
-            frame_complete = self.ppu.tick(cycles)
+            frame_complete = ppu.tick(cycles)
 
             # --- Input register ---
-            self.io.write16(_KEYINPUT_OFFSET, self.input.keyinput)
+            io.write16(keyinput_offset, input_dev.keyinput)
 
             # --- Interrupts ---
-            self.cpu.check_interrupts()
+            cpu.check_interrupts()
 
+        self._frame_count += 1
         return True
 
     # ------------------------------------------------------------------

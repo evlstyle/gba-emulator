@@ -92,17 +92,6 @@ cdef inline tuple rotate_right(unsigned int val, int amount):
 cdef class CPU:
     """ARM7TDMI processor emulation."""
 
-    cdef public object memory
-    cdef public list registers
-    cdef public unsigned int cpsr
-    cdef public dict spsr
-    cdef public dict banked_sp
-    cdef public dict banked_lr
-    cdef public list banked_fiq_r8_r12
-    cdef public list banked_usr_r8_r12
-    cdef public bint halted
-    cdef public object io
-    cdef public int cycles
 
     def __init__(self, object memory):
         self.memory = memory
@@ -215,48 +204,44 @@ cdef class CPU:
 
     cpdef set_nz(self, value):
         """Set N and Z flags based on a 32-bit result value."""
-        cdef unsigned int v
-        v = <unsigned int>(value & MASK_32)
-        self.n = bool(v & 0x80000000)
-        self.z = v == 0
+        cdef unsigned int v, cpsr
+        v = <unsigned int>(value & 0xFFFFFFFF)
+        cpsr = self.cpsr & ~((1 << 31) | (1 << 30))
+        if v & 0x80000000:
+            cpsr |= (1 << 31)
+        if v == 0:
+            cpsr |= (1 << 30)
+        self.cpsr = cpsr
 
     # ─── Condition evaluation ────────────────────────────────────────────
 
-    cpdef check_condition(self, unsigned int cond):
+    cpdef bint check_condition(self, unsigned int cond):
         """Evaluate an ARM condition code (bits 31-28 of an ARM instruction).
 
         Returns True if the condition passes.
         """
-        if cond == 0x0:   # EQ — Z set
-            return self.z
-        if cond == 0x1:   # NE — Z clear
-            return not self.z
-        if cond == 0x2:   # CS/HS — C set
-            return self.c
-        if cond == 0x3:   # CC/LO — C clear
-            return not self.c
-        if cond == 0x4:   # MI — N set
-            return self.n
-        if cond == 0x5:   # PL — N clear
-            return not self.n
-        if cond == 0x6:   # VS — V set
-            return self.v
-        if cond == 0x7:   # VC — V clear
-            return not self.v
-        if cond == 0x8:   # HI — C set and Z clear
-            return self.c and not self.z
-        if cond == 0x9:   # LS — C clear or Z set
-            return not self.c or self.z
-        if cond == 0xA:   # GE — N == V
-            return self.n == self.v
-        if cond == 0xB:   # LT — N != V
-            return self.n != self.v
-        if cond == 0xC:   # GT — Z clear and N == V
-            return not self.z and (self.n == self.v)
-        if cond == 0xD:   # LE — Z set or N != V
-            return self.z or (self.n != self.v)
-        if cond == 0xE:   # AL — always
+        cdef unsigned int cpsr = self.cpsr
+        cdef bint n, z, c, v
+        if cond == 0xE:   # AL — always (most common, check first)
             return True
+        n = (cpsr >> 31) & 1
+        z = (cpsr >> 30) & 1
+        c = (cpsr >> 29) & 1
+        v = (cpsr >> 28) & 1
+        if cond == 0x0: return z
+        if cond == 0x1: return not z
+        if cond == 0x2: return c
+        if cond == 0x3: return not c
+        if cond == 0x4: return n
+        if cond == 0x5: return not n
+        if cond == 0x6: return v
+        if cond == 0x7: return not v
+        if cond == 0x8: return c and not z
+        if cond == 0x9: return not c or z
+        if cond == 0xA: return n == v
+        if cond == 0xB: return n != v
+        if cond == 0xC: return not z and (n == v)
+        if cond == 0xD: return z or (n != v)
         # 0xF — NV / unconditional in ARMv5+, treat as always for ARMv4
         return True
 
@@ -265,7 +250,7 @@ cdef class CPU:
     cpdef switch_mode(self, new_mode):
         """Bank current registers and load the new mode's banked registers."""
         cdef int old_mode, i
-        old_mode = self.mode
+        old_mode = self.cpsr & 0x1F
         if old_mode == new_mode:
             # Just update CPSR mode bits (no banking needed)
             self.cpsr = (self.cpsr & ~0x1F) | new_mode
@@ -340,11 +325,12 @@ cdef class CPU:
     cpdef check_interrupts(self):
         """Check and raise IRQ if conditions are met."""
         cdef unsigned int ime, ie, if_
-        if self.irq_disabled:
+        cdef unsigned int cpsr = self.cpsr
+        if cpsr & (1 << 7):  # IRQ disabled
             return
         if self.io is None:
             return
-        ime = self.io.read_halfword(0x208)  # IME (relative I/O offset)
+        ime = self.io.read_halfword(0x208)
         if not (ime & 1):
             return
         ie = self.io.read_halfword(0x200)
@@ -391,7 +377,7 @@ cdef class CPU:
 
     cpdef step(self):
         """Fetch, decode, and execute one instruction. Returns cycles consumed."""
-        cdef unsigned int pc, instruction
+        cdef unsigned int pc, instruction, cpsr
         cdef int cycles
 
         if self.halted:
@@ -399,33 +385,27 @@ cdef class CPU:
 
         self.check_interrupts()
 
-        if self.thumb:
-            # Thumb mode: fetch 16-bit instruction
-            pc = self.registers[PC]
+        cpsr = self.cpsr
+        if cpsr & (1 << 5):  # Thumb mode
+            pc = <unsigned int>self.registers[15]
             instruction = self.memory.read_halfword(pc)
 
-            # Set pipeline PC: in Thumb, reading PC gives instruction_addr + 4
-            self.registers[PC] = (pc + 4) & MASK_32
+            self.registers[15] = (pc + 4) & 0xFFFFFFFF
 
             cycles = execute_thumb(self, instruction)
 
-            # If PC was not modified by the instruction (still at pipeline value),
-            # advance to next instruction
-            if self.registers[PC] == ((pc + 4) & MASK_32):
-                self.registers[PC] = (pc + 2) & MASK_32
+            if <unsigned int>self.registers[15] == ((pc + 4) & 0xFFFFFFFF):
+                self.registers[15] = (pc + 2) & 0xFFFFFFFF
         else:
-            # ARM mode: fetch 32-bit instruction
-            pc = self.registers[PC]
+            pc = <unsigned int>self.registers[15]
             instruction = self.memory.read_word(pc)
 
-            # Set pipeline PC: in ARM, reading PC gives instruction_addr + 8
-            self.registers[PC] = (pc + 8) & MASK_32
+            self.registers[15] = (pc + 8) & 0xFFFFFFFF
 
             cycles = execute_arm(self, instruction)
 
-            # If PC was not modified, advance to next instruction
-            if self.registers[PC] == ((pc + 8) & MASK_32):
-                self.registers[PC] = (pc + 4) & MASK_32
+            if <unsigned int>self.registers[15] == ((pc + 8) & 0xFFFFFFFF):
+                self.registers[15] = (pc + 4) & 0xFFFFFFFF
 
         self.cycles += cycles
         return cycles

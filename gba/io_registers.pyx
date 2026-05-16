@@ -29,10 +29,6 @@ _OFF_TM0CNT_H = TM0CNT_H - IO_BASE
 
 cdef class IoRegisters:
 
-    cdef public bytearray data
-    cdef public object dma
-    cdef public object timers
-    cdef public bint halted
 
     def __init__(self):
         self.data = bytearray(IO_SIZE)

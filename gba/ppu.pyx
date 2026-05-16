@@ -7,6 +7,9 @@ bitmap modes (3-5), sprites, and priority compositing.
 
 cimport cython
 
+from gba.io_registers cimport IoRegisters
+from gba.memory cimport Memory
+
 from gba.constants import (
     DMA_TRIGGER_HBLANK,
     DMA_TRIGGER_VBLANK,
@@ -86,33 +89,35 @@ cdef int _read_tile_pixel_c(
 ):
     """Read a single pixel's palette index from tile data in VRAM."""
     cdef unsigned int addr, byte_val
+    cdef unsigned char* vram_ptr = <unsigned char*>vram
     if palette_mode == 0:
         # 4bpp: 32 bytes per tile
         addr = tile_base + tile_num * 32 + y * 4 + x // 2
         if addr >= <unsigned int>len(vram):
             return 0
-        byte_val = vram[addr]
+        byte_val = vram_ptr[addr]
         return (byte_val >> 4) & 0x0F if (x & 1) else byte_val & 0x0F
     else:
         # 8bpp: 64 bytes per tile
         addr = tile_base + tile_num * 64 + y * 8 + x
         if addr >= <unsigned int>len(vram):
             return 0
-        return vram[addr]
+        return vram_ptr[addr]
 
 cdef int _oam_affine_param_c(bytearray oam, unsigned int group, unsigned int index):
     """Read a 16-bit signed affine parameter from OAM rotation data."""
     cdef unsigned int addr, val
+    cdef unsigned char* oam_ptr = <unsigned char*>oam
     addr = group * 32 + 6 + index * 8
-    val = oam[addr] | (oam[addr + 1] << 8)
+    val = oam_ptr[addr] | (oam_ptr[addr + 1] << 8)
     return val - 0x10000 if val >= 0x8000 else val
 
 
 cdef class PPU:
     """Scanline-based Pixel Processing Unit for the GBA."""
 
-    cdef public object memory
-    cdef public object io
+    cdef public Memory memory
+    cdef public IoRegisters io
     cdef public bytearray framebuffer
     cdef public int cycle_counter
     cdef public bint _in_hblank
@@ -120,7 +125,7 @@ cdef class PPU:
     cdef public list _sprite_buffer
     cdef public list _sprite_priority
 
-    def __init__(self, object memory, object io):
+    def __init__(self, Memory memory, IoRegisters io):
         self.memory = memory
         self.io = io
 
@@ -159,16 +164,16 @@ cdef class PPU:
 
     cdef unsigned int _read_io16(self, unsigned int offset):
         """Read a 16-bit I/O register. *offset* is relative to 0x0400_0000."""
-        cdef bytearray regs = self.io.data
+        cdef unsigned char* regs = <unsigned char*>self.io.data
         return regs[offset] | (regs[offset + 1] << 8)
 
     cdef void _write_io16(self, unsigned int offset, unsigned int value):
-        cdef bytearray regs = self.io.data
+        cdef unsigned char* regs = <unsigned char*>self.io.data
         regs[offset] = value & 0xFF
         regs[offset + 1] = (value >> 8) & 0xFF
 
     cdef unsigned int _read_io32(self, unsigned int offset):
-        cdef bytearray regs = self.io.data
+        cdef unsigned char* regs = <unsigned char*>self.io.data
         return (
             regs[offset]
             | (regs[offset + 1] << 8)
@@ -273,6 +278,7 @@ cdef class PPU:
         cdef unsigned int dispcnt, mode, forced_blank
         cdef int row_offset, i
         cdef bytearray fb
+        cdef unsigned char* fb_ptr0
 
         dispcnt = self._read_io16(0x00)
         mode = dispcnt & 0x07
@@ -283,8 +289,9 @@ cdef class PPU:
 
         if forced_blank:
             # Forced blank — white scanline
+            fb_ptr0 = <unsigned char*>fb
             for i in range(SCREEN_WIDTH * 3):
-                fb[row_offset + i] = 0xFF
+                fb_ptr0[row_offset + i] = 0xFF
             return
 
         if mode == 3:
@@ -306,55 +313,64 @@ cdef class PPU:
     cdef void _render_mode3(self, int line, bytearray fb, int row_off):
         """Mode 3 — 240x160, 15-bit direct color."""
         cdef bytearray vram = self.memory.vram
+        cdef unsigned char* vram_ptr = <unsigned char*>vram
+        cdef unsigned char* fb_ptr = <unsigned char*>fb
         cdef unsigned int vram_row = line * SCREEN_WIDTH * 2
         cdef list lut = _5TO8
         cdef int idx = row_off
         cdef unsigned int x, addr, color
         for x in range(SCREEN_WIDTH):
             addr = vram_row + x * 2
-            color = vram[addr] | (vram[addr + 1] << 8)
-            fb[idx] = lut[color & 0x1F]
-            fb[idx + 1] = lut[(color >> 5) & 0x1F]
-            fb[idx + 2] = lut[(color >> 10) & 0x1F]
+            color = vram_ptr[addr] | (vram_ptr[addr + 1] << 8)
+            fb_ptr[idx] = lut[color & 0x1F]
+            fb_ptr[idx + 1] = lut[(color >> 5) & 0x1F]
+            fb_ptr[idx + 2] = lut[(color >> 10) & 0x1F]
             idx += 3
 
     cdef void _render_mode4(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
         """Mode 4 — 240x160, 8-bit indexed, double-buffered."""
         cdef bytearray vram = self.memory.vram
         cdef bytearray palette = self.memory.palette
+        cdef unsigned char* vram_ptr = <unsigned char*>vram
+        cdef unsigned char* pal_ptr = <unsigned char*>palette
+        cdef unsigned char* fb_ptr = <unsigned char*>fb
         cdef unsigned int frame_base = 0xA000 if (dispcnt & 0x10) else 0
         cdef unsigned int vram_row = frame_base + line * 240
         cdef list lut = _5TO8
         cdef int idx = row_off
         cdef unsigned int x, pal_idx, pal_addr, color
         for x in range(240):
-            pal_idx = vram[vram_row + x]
+            pal_idx = vram_ptr[vram_row + x]
             pal_addr = pal_idx * 2
-            color = palette[pal_addr] | (palette[pal_addr + 1] << 8)
-            fb[idx] = lut[color & 0x1F]
-            fb[idx + 1] = lut[(color >> 5) & 0x1F]
-            fb[idx + 2] = lut[(color >> 10) & 0x1F]
+            color = pal_ptr[pal_addr] | (pal_ptr[pal_addr + 1] << 8)
+            fb_ptr[idx] = lut[color & 0x1F]
+            fb_ptr[idx + 1] = lut[(color >> 5) & 0x1F]
+            fb_ptr[idx + 2] = lut[(color >> 10) & 0x1F]
             idx += 3
 
     cdef void _render_mode5(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
         """Mode 5 — 160x128, 15-bit direct color, double-buffered."""
         cdef bytearray vram = self.memory.vram
+        cdef unsigned char* vram_ptr = <unsigned char*>vram
+        cdef unsigned char* fb_ptr = <unsigned char*>fb
         cdef unsigned int frame_base = 0xA000 if (dispcnt & 0x10) else 0
         cdef list lut = _5TO8
         cdef int idx = row_off
         cdef unsigned int x, addr, color, bg_color, r, g, b, vram_row
         cdef bytearray palette
+        cdef unsigned char* pal_ptr5
         if line >= 128:
             # Outside mode-5 area — backdrop
             palette = self.memory.palette
-            bg_color = palette[0] | (palette[1] << 8)
+            pal_ptr5 = <unsigned char*>palette
+            bg_color = pal_ptr5[0] | (pal_ptr5[1] << 8)
             r = lut[bg_color & 0x1F]
             g = lut[(bg_color >> 5) & 0x1F]
             b = lut[(bg_color >> 10) & 0x1F]
             for x in range(SCREEN_WIDTH):
-                fb[idx] = r
-                fb[idx + 1] = g
-                fb[idx + 2] = b
+                fb_ptr[idx] = r
+                fb_ptr[idx + 1] = g
+                fb_ptr[idx + 2] = b
                 idx += 3
             return
 
@@ -362,14 +378,14 @@ cdef class PPU:
         for x in range(SCREEN_WIDTH):
             if x < 160:
                 addr = vram_row + x * 2
-                color = vram[addr] | (vram[addr + 1] << 8)
-                fb[idx] = lut[color & 0x1F]
-                fb[idx + 1] = lut[(color >> 5) & 0x1F]
-                fb[idx + 2] = lut[(color >> 10) & 0x1F]
+                color = vram_ptr[addr] | (vram_ptr[addr + 1] << 8)
+                fb_ptr[idx] = lut[color & 0x1F]
+                fb_ptr[idx + 1] = lut[(color >> 5) & 0x1F]
+                fb_ptr[idx + 2] = lut[(color >> 10) & 0x1F]
             else:
-                fb[idx] = 0
-                fb[idx + 1] = 0
-                fb[idx + 2] = 0
+                fb_ptr[idx] = 0
+                fb_ptr[idx + 1] = 0
+                fb_ptr[idx + 2] = 0
             idx += 3
 
     # ------------------------------------------------------------------
@@ -443,11 +459,12 @@ cdef class PPU:
             self._render_sprites_line(line, palette, lut, scanline_r, scanline_g, scanline_b, scanline_prio)
 
         # Write composited scanline to framebuffer
+        cdef unsigned char* fb_ptr = <unsigned char*>fb
         idx = row_off
         for x in range(SCREEN_WIDTH):
-            fb[idx] = scanline_r[x]
-            fb[idx + 1] = scanline_g[x]
-            fb[idx + 2] = scanline_b[x]
+            fb_ptr[idx] = scanline_r[x]
+            fb_ptr[idx + 1] = scanline_g[x]
+            fb_ptr[idx + 2] = scanline_b[x]
             idx += 3
 
     # ------------------------------------------------------------------
@@ -467,6 +484,8 @@ cdef class PPU:
         list sp,
     ):
         cdef bytearray vram = self.memory.vram
+        cdef unsigned char* vram_ptr = <unsigned char*>vram
+        cdef unsigned char* pal_ptr = <unsigned char*>palette
         cdef unsigned int cnt, tile_base, map_base, palette_mode, screen_size
         cdef unsigned int scr_w, scr_h, hofs, vofs
         cdef unsigned int y, sbb_y, tile_row, fine_y
@@ -509,7 +528,7 @@ cdef class PPU:
                 sbb = sbb_x + sbb_y * 2
 
             map_addr = map_base + sbb * 0x800 + tile_row * 64 + tile_col * 2
-            entry = vram[map_addr] | (vram[map_addr + 1] << 8)
+            entry = vram_ptr[map_addr] | (vram_ptr[map_addr + 1] << 8)
 
             tile_num = entry & 0x3FF
             h_flip = (entry >> 10) & 1
@@ -530,7 +549,7 @@ cdef class PPU:
             if palette_mode == 0:
                 pal_addr = (pal_num * 16 + color_idx) * 2
 
-            c = palette[pal_addr] | (palette[pal_addr + 1] << 8)
+            c = pal_ptr[pal_addr] | (pal_ptr[pal_addr + 1] << 8)
             sr[x] = lut[c & 0x1F]
             sg[x] = lut[(c >> 5) & 0x1F]
             sb[x] = lut[(c >> 10) & 0x1F]
@@ -553,6 +572,8 @@ cdef class PPU:
         list sp,
     ):
         cdef bytearray vram = self.memory.vram
+        cdef unsigned char* vram_ptr = <unsigned char*>vram
+        cdef unsigned char* pal_ptr = <unsigned char*>palette
         cdef unsigned int cnt, tile_base, map_base, screen_size, scr_px
         cdef unsigned int tiles_per_row, overflow_wrap, aff_offset
         cdef int pa, pb, pc, pd, ref_x, ref_y, start_x, start_y
@@ -603,19 +624,19 @@ cdef class PPU:
             map_addr = map_base + tile_row * tiles_per_row + tile_col
             if map_addr >= vram_len:
                 continue
-            tile_num = vram[map_addr]
+            tile_num = vram_ptr[map_addr]
 
             # Affine BGs are always 8bpp
             pixel_addr = tile_base + tile_num * 64 + fine_y * 8 + fine_x
             if pixel_addr >= vram_len:
                 continue
-            color_idx = vram[pixel_addr]
+            color_idx = vram_ptr[pixel_addr]
 
             if color_idx == 0:
                 continue
 
             pal_addr = color_idx * 2
-            c = palette[pal_addr] | (palette[pal_addr + 1] << 8)
+            c = pal_ptr[pal_addr] | (pal_ptr[pal_addr + 1] << 8)
             sr[x] = lut[c & 0x1F]
             sg[x] = lut[(c >> 5) & 0x1F]
             sb[x] = lut[(c >> 10) & 0x1F]
@@ -638,6 +659,7 @@ cdef class PPU:
         """Render all visible sprites for the given scanline."""
         cdef bytearray oam = self.memory.oam
         cdef bytearray vram = self.memory.vram
+        cdef unsigned char* oam_ptr = <unsigned char*>oam
         cdef unsigned int dispcnt = self._read_io16(0x00)
         cdef unsigned int obj_mapping_1d = (dispcnt >> 6) & 1
 
@@ -657,9 +679,9 @@ cdef class PPU:
 
         for obj in range(127, -1, -1):
             base = <unsigned int>obj * 8
-            attr0 = oam[base] | (oam[base + 1] << 8)
-            attr1 = oam[base + 2] | (oam[base + 3] << 8)
-            attr2 = oam[base + 4] | (oam[base + 5] << 8)
+            attr0 = oam_ptr[base] | (oam_ptr[base + 1] << 8)
+            attr1 = oam_ptr[base + 2] | (oam_ptr[base + 3] << 8)
+            attr2 = oam_ptr[base + 4] | (oam_ptr[base + 5] << 8)
 
             obj_mode = (attr0 >> 10) & 0x03
             if obj_mode == 2:
@@ -777,6 +799,7 @@ cdef class PPU:
     ):
         """Composite a sprite pixel if it has higher (lower-numbered) priority."""
         cdef unsigned int pal_addr, c
+        cdef unsigned char* pal_ptr = <unsigned char*>palette
         if prio > <unsigned int>sp[x]:
             return
 
@@ -785,7 +808,7 @@ cdef class PPU:
         else:
             pal_addr = 0x200 + cidx * 2
 
-        c = palette[pal_addr] | (palette[pal_addr + 1] << 8)
+        c = pal_ptr[pal_addr] | (pal_ptr[pal_addr + 1] << 8)
         sr[x] = lut[c & 0x1F]
         sg[x] = lut[(c >> 5) & 0x1F]
         sb[x] = lut[(c >> 10) & 0x1F]
@@ -805,6 +828,7 @@ cdef class PPU:
         cdef unsigned int tile_col, tile_row, fine_x, fine_y
         cdef unsigned int tile_num, tile_addr, byte_addr, byte_val
         cdef unsigned int vram_len = <unsigned int>len(vram)
+        cdef unsigned char* vram_ptr = <unsigned char*>vram
 
         tile_col = <unsigned int>sprite_x // 8
         tile_row = <unsigned int>sprite_y // 8
@@ -821,7 +845,7 @@ cdef class PPU:
             byte_addr = tile_addr + fine_y * 4 + fine_x // 2
             if byte_addr >= vram_len:
                 return 0
-            byte_val = vram[byte_addr]
+            byte_val = vram_ptr[byte_addr]
             return (byte_val >> 4) & 0x0F if (fine_x & 1) else byte_val & 0x0F
         else:  # 8bpp
             if mapping_1d:
@@ -833,7 +857,7 @@ cdef class PPU:
             byte_addr = tile_addr + fine_y * 8 + fine_x
             if byte_addr >= vram_len:
                 return 0
-            return vram[byte_addr]
+            return vram_ptr[byte_addr]
 
     # ------------------------------------------------------------------
     # Tile data reading helpers (public API)

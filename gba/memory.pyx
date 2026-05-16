@@ -3,6 +3,8 @@
 
 cimport cython
 
+from gba.io_registers cimport IoRegisters
+
 from .constants import (
     BIOS_SIZE,
     EWRAM_SIZE,
@@ -18,8 +20,6 @@ from .constants import (
 cdef class Memory:
     """Address-space router for the GBA's memory map."""
 
-    cdef public bytearray bios, ewram, iwram, palette, vram, oam, sram, rom
-    cdef public object io
 
     def __init__(self):
         self.bios = bytearray(BIOS_SIZE)

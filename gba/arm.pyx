@@ -2,6 +2,7 @@
 """ARM (32-bit) instruction decoder/executor for GBA ARM7TDMI emulator."""
 
 cimport cython
+from gba.cpu cimport CPU
 
 from gba.constants import (
     MODE_USR, MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_ABT, MODE_UND, MODE_SYS,
@@ -19,7 +20,79 @@ cdef inline unsigned int _sign_extend(unsigned int value, int bits):
     return value
 
 
-cdef tuple _decode_operand2(object cpu, unsigned int instruction):
+cdef inline tuple _lsl(unsigned int val, int amount):
+    cdef unsigned int carry, result
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    if amount < 32:
+        carry = (val >> (32 - amount)) & 1
+        result = (val << amount) & 0xFFFFFFFF
+        return result, carry
+    if amount == 32: return 0, val & 1
+    return 0, 0
+
+cdef inline tuple _lsr(unsigned int val, int amount):
+    cdef unsigned int carry, result
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    if amount < 32:
+        carry = (val >> (amount - 1)) & 1
+        result = val >> amount
+        return result, carry
+    if amount == 32: return 0, (val >> 31) & 1
+    return 0, 0
+
+cdef inline tuple _asr(unsigned int val, int amount):
+    cdef unsigned int carry, result
+    cdef long long signed_val
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    signed_val = <long long>val - 0x100000000 if val & 0x80000000 else <long long>val
+    if amount < 32:
+        carry = (val >> (amount - 1)) & 1
+        result = (<long long>signed_val >> amount) & 0xFFFFFFFF
+        return result, carry
+    if val & 0x80000000: return 0xFFFFFFFF, 1
+    return 0, 0
+
+cdef inline tuple _ror(unsigned int val, int amount):
+    cdef unsigned int result, carry
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    amount &= 31
+    if amount == 0: return val, (val >> 31) & 1
+    result = ((val >> amount) | (val << (32 - amount))) & 0xFFFFFFFF
+    carry = (result >> 31) & 1
+    return result, carry
+
+
+cdef inline bint _check_cond(unsigned int cpsr, unsigned int cond):
+    """Evaluate ARM condition code directly from CPSR bits."""
+    cdef bint n, z, c, v
+    if cond == 0xE:  # AL — most common, fast path
+        return True
+    n = (cpsr >> 31) & 1
+    z = (cpsr >> 30) & 1
+    c = (cpsr >> 29) & 1
+    v = (cpsr >> 28) & 1
+    if cond == 0x0: return z         # EQ
+    if cond == 0x1: return not z     # NE
+    if cond == 0x2: return c         # CS
+    if cond == 0x3: return not c     # CC
+    if cond == 0x4: return n         # MI
+    if cond == 0x5: return not n     # PL
+    if cond == 0x6: return v         # VS
+    if cond == 0x7: return not v     # VC
+    if cond == 0x8: return c and not z      # HI
+    if cond == 0x9: return not c or z       # LS
+    if cond == 0xA: return n == v           # GE
+    if cond == 0xB: return n != v           # LT
+    if cond == 0xC: return not z and n == v # GT
+    if cond == 0xD: return z or n != v      # LE
+    return True  # 0xF
+
+
+cdef tuple _decode_operand2(CPU cpu, unsigned int instruction):
     """
     Decode operand2 for data processing instructions.
     Returns (value, shifter_carry_out).
@@ -33,9 +106,9 @@ cdef tuple _decode_operand2(object cpu, unsigned int instruction):
         imm = instruction & 0xFF
         rotate = ((instruction >> 8) & 0xF) * 2
         if rotate == 0:
-            return imm, cpu.c
+            return imm, (cpu.cpsr >> 29) & 1
         else:
-            result, carry = cpu.rotate_right(imm, rotate)
+            result, carry = _ror(imm, rotate)
             return result, carry
     else:
         rm = instruction & 0xF
@@ -51,24 +124,24 @@ cdef tuple _decode_operand2(object cpu, unsigned int instruction):
         value = cpu.registers[rm]
 
         if shift_type == 0:  # LSL
-            result, carry = cpu.logical_shift_left(value, shift_amount)
+            result, carry = _lsl(value, shift_amount)
         elif shift_type == 1:  # LSR
-            result, carry = cpu.logical_shift_right(value, shift_amount)
+            result, carry = _lsr(value, shift_amount)
         elif shift_type == 2:  # ASR
-            result, carry = cpu.arithmetic_shift_right(value, shift_amount)
+            result, carry = _asr(value, shift_amount)
         else:  # ROR
-            result, carry = cpu.rotate_right(value, shift_amount)
+            result, carry = _ror(value, shift_amount)
 
         return result, carry
 
 
-cdef int _do_data_processing(object cpu, unsigned int instruction):
+cdef int _do_data_processing(CPU cpu, unsigned int instruction):
     """Execute data processing instruction. Returns cycles."""
     cdef unsigned int opcode, s_bit, rn_idx, rd_idx
     cdef unsigned int rn, op2, shifter_carry, result
     cdef int carry_out, overflow_out
     cdef int write_result
-    cdef unsigned int c_val
+    cdef unsigned int c_val, cpsr
 
     opcode = (instruction >> 21) & 0xF
     s_bit = (instruction >> 20) & 1
@@ -79,8 +152,8 @@ cdef int _do_data_processing(object cpu, unsigned int instruction):
     op2, shifter_carry = _decode_operand2(cpu, instruction)
 
     result = 0
-    carry_out = cpu.c
-    overflow_out = cpu.v
+    carry_out = (cpu.cpsr >> 29) & 1
+    overflow_out = (cpu.cpsr >> 28) & 1
     write_result = 1
 
     if opcode == 0x0:  # AND
@@ -102,17 +175,17 @@ cdef int _do_data_processing(object cpu, unsigned int instruction):
         carry_out = (rn + op2) > MASK_32
         overflow_out = (~(rn ^ op2) & (rn ^ result) & 0x80000000) != 0
     elif opcode == 0x5:  # ADC
-        c_val = 1 if cpu.c else 0
+        c_val = (cpu.cpsr >> 29) & 1
         result = (rn + op2 + c_val) & MASK_32
         carry_out = (rn + op2 + c_val) > MASK_32
         overflow_out = (~(rn ^ op2) & (rn ^ result) & 0x80000000) != 0
     elif opcode == 0x6:  # SBC
-        c_val = 0 if cpu.c else 1
+        c_val = 1 - ((cpu.cpsr >> 29) & 1)
         result = (rn - op2 - c_val) & MASK_32
         carry_out = (<long long>rn - <long long>op2 - <long long>c_val) >= 0
         overflow_out = ((rn ^ op2) & (rn ^ result) & 0x80000000) != 0
     elif opcode == 0x7:  # RSC
-        c_val = 0 if cpu.c else 1
+        c_val = 1 - ((cpu.cpsr >> 29) & 1)
         result = (op2 - rn - c_val) & MASK_32
         carry_out = (<long long>op2 - <long long>rn - <long long>c_val) >= 0
         overflow_out = ((op2 ^ rn) & (op2 ^ result) & 0x80000000) != 0
@@ -152,12 +225,19 @@ cdef int _do_data_processing(object cpu, unsigned int instruction):
 
     if s_bit:
         if rd_idx == PC:
-            if cpu.mode != MODE_USR:
-                cpu.cpsr = cpu.spsr[cpu.mode]
+            if (cpu.cpsr & 0x1F) != MODE_USR:
+                cpu.cpsr = cpu.spsr[cpu.cpsr & 0x1F]
         else:
-            cpu.set_nz(result)
-            cpu.c = carry_out
-            cpu.v = overflow_out
+            cpsr = cpu.cpsr & 0x0FFFFFFF
+            if result & 0x80000000:
+                cpsr |= (1 << 31)
+            if (result & MASK_32) == 0:
+                cpsr |= (1 << 30)
+            if carry_out:
+                cpsr |= (1 << 29)
+            if overflow_out:
+                cpsr |= (1 << 28)
+            cpu.cpsr = cpsr
 
     if write_result and rd_idx == PC:
         return 3
@@ -165,12 +245,13 @@ cdef int _do_data_processing(object cpu, unsigned int instruction):
     return 1
 
 
-cdef int _do_multiply(object cpu, unsigned int instruction):
+cdef int _do_multiply(CPU cpu, unsigned int instruction):
     """Execute multiply instruction. Returns cycles."""
     cdef unsigned int variant, s_bit, rd_idx, rn_idx, rs_idx, rm_idx
     cdef unsigned int rm, rs, rn, result
     cdef long long result_64, acc
     cdef long long rm_signed, rs_signed
+    cdef unsigned int cpsr, nz_val
 
     variant = (instruction >> 21) & 0x7
     s_bit = (instruction >> 20) & 1
@@ -186,21 +267,37 @@ cdef int _do_multiply(object cpu, unsigned int instruction):
         result = (rm * rs) & MASK_32
         cpu.registers[rd_idx] = result
         if s_bit:
-            cpu.set_nz(result)
+            cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+            if result & 0x80000000:
+                cpsr |= (1 << 31)
+            if (result & MASK_32) == 0:
+                cpsr |= (1 << 30)
+            cpu.cpsr = cpsr
         return 2
     elif variant == 0x1:  # MLA
         rn = cpu.registers[rn_idx]
         result = (rm * rs + rn) & MASK_32
         cpu.registers[rd_idx] = result
         if s_bit:
-            cpu.set_nz(result)
+            cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+            if result & 0x80000000:
+                cpsr |= (1 << 31)
+            if (result & MASK_32) == 0:
+                cpsr |= (1 << 30)
+            cpu.cpsr = cpsr
         return 3
     elif variant == 0x4:  # UMULL
         result_64 = <long long>rm * <long long>rs
         cpu.registers[rn_idx] = result_64 & MASK_32  # RdLo
         cpu.registers[rd_idx] = (result_64 >> 32) & MASK_32  # RdHi
         if s_bit:
-            cpu.set_nz(cpu.registers[rd_idx])
+            nz_val = cpu.registers[rd_idx]
+            cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+            if nz_val & 0x80000000:
+                cpsr |= (1 << 31)
+            if (nz_val & MASK_32) == 0:
+                cpsr |= (1 << 30)
+            cpu.cpsr = cpsr
         return 3
     elif variant == 0x5:  # UMLAL
         result_64 = <long long>rm * <long long>rs
@@ -209,7 +306,13 @@ cdef int _do_multiply(object cpu, unsigned int instruction):
         cpu.registers[rn_idx] = result_64 & MASK_32  # RdLo
         cpu.registers[rd_idx] = (result_64 >> 32) & MASK_32  # RdHi
         if s_bit:
-            cpu.set_nz(cpu.registers[rd_idx])
+            nz_val = cpu.registers[rd_idx]
+            cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+            if nz_val & 0x80000000:
+                cpsr |= (1 << 31)
+            if (nz_val & MASK_32) == 0:
+                cpsr |= (1 << 30)
+            cpu.cpsr = cpsr
         return 4
     elif variant == 0x6:  # SMULL
         rm_signed = <long long>_sign_extend(rm, 32) if rm & 0x80000000 else <long long>rm
@@ -218,7 +321,13 @@ cdef int _do_multiply(object cpu, unsigned int instruction):
         cpu.registers[rn_idx] = result_64 & MASK_32  # RdLo
         cpu.registers[rd_idx] = (result_64 >> 32) & MASK_32  # RdHi
         if s_bit:
-            cpu.set_nz(cpu.registers[rd_idx])
+            nz_val = cpu.registers[rd_idx]
+            cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+            if nz_val & 0x80000000:
+                cpsr |= (1 << 31)
+            if (nz_val & MASK_32) == 0:
+                cpsr |= (1 << 30)
+            cpu.cpsr = cpsr
         return 3
     elif variant == 0x7:  # SMLAL
         rm_signed = <long long>_sign_extend(rm, 32) if rm & 0x80000000 else <long long>rm
@@ -231,13 +340,19 @@ cdef int _do_multiply(object cpu, unsigned int instruction):
         cpu.registers[rn_idx] = result_64 & MASK_32  # RdLo
         cpu.registers[rd_idx] = (result_64 >> 32) & MASK_32  # RdHi
         if s_bit:
-            cpu.set_nz(cpu.registers[rd_idx])
+            nz_val = cpu.registers[rd_idx]
+            cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+            if nz_val & 0x80000000:
+                cpsr |= (1 << 31)
+            if (nz_val & MASK_32) == 0:
+                cpsr |= (1 << 30)
+            cpu.cpsr = cpsr
         return 4
 
     return 1
 
 
-cdef int _do_single_transfer(object cpu, unsigned int instruction):
+cdef int _do_single_transfer(CPU cpu, unsigned int instruction):
     """Execute single data transfer (LDR/STR). Returns cycles."""
     cdef unsigned int is_reg_offset, pre_index, up, byte_transfer, writeback, load
     cdef unsigned int rn_idx, rd_idx, rm, shift_type, shift_amount, value
@@ -261,13 +376,13 @@ cdef int _do_single_transfer(object cpu, unsigned int instruction):
         value = cpu.registers[rm]
 
         if shift_type == 0:  # LSL
-            offset, _ = cpu.logical_shift_left(value, shift_amount)
+            offset, _ = _lsl(value, shift_amount)
         elif shift_type == 1:  # LSR
-            offset, _ = cpu.logical_shift_right(value, shift_amount)
+            offset, _ = _lsr(value, shift_amount)
         elif shift_type == 2:  # ASR
-            offset, _ = cpu.arithmetic_shift_right(value, shift_amount)
+            offset, _ = _asr(value, shift_amount)
         else:  # ROR
-            offset, _ = cpu.rotate_right(value, shift_amount)
+            offset, _ = _ror(value, shift_amount)
     else:
         offset = instruction & 0xFFF
 
@@ -309,7 +424,7 @@ cdef int _do_single_transfer(object cpu, unsigned int instruction):
     return 3 if load else 2
 
 
-cdef int _do_halfword_transfer(object cpu, unsigned int instruction):
+cdef int _do_halfword_transfer(CPU cpu, unsigned int instruction):
     """Execute halfword/signed data transfer. Returns cycles."""
     cdef unsigned int pre_index, up, imm_offset, writeback, load
     cdef unsigned int rn_idx, rd_idx, transfer_type, rm
@@ -366,7 +481,7 @@ cdef int _do_halfword_transfer(object cpu, unsigned int instruction):
     return 3 if load else 2
 
 
-cdef int _do_block_transfer(object cpu, unsigned int instruction):
+cdef int _do_block_transfer(CPU cpu, unsigned int instruction):
     """Execute block data transfer (LDM/STM). Returns cycles."""
     cdef unsigned int pre_index, up, s_bit, writeback, load
     cdef unsigned int rn_idx, reg_list, base, address, data
@@ -391,7 +506,7 @@ cdef int _do_block_transfer(object cpu, unsigned int instruction):
 
     original_mode = None
     if s_bit and (not load or not (reg_list & (1 << PC))):
-        original_mode = cpu.mode
+        original_mode = cpu.cpsr & 0x1F
         cpu.switch_mode(MODE_USR)
 
     for i in range(16):
@@ -412,8 +527,8 @@ cdef int _do_block_transfer(object cpu, unsigned int instruction):
         cpu.switch_mode(original_mode)
 
     if s_bit and load and (reg_list & (1 << PC)):
-        if cpu.mode != MODE_USR:
-            cpu.cpsr = cpu.spsr[cpu.mode]
+        if (cpu.cpsr & 0x1F) != MODE_USR:
+            cpu.cpsr = cpu.spsr[cpu.cpsr & 0x1F]
 
     if writeback:
         if up:
@@ -424,7 +539,7 @@ cdef int _do_block_transfer(object cpu, unsigned int instruction):
     return reg_count + 2 if load else reg_count + 1
 
 
-cdef int _do_branch(object cpu, unsigned int instruction):
+cdef int _do_branch(CPU cpu, unsigned int instruction):
     """Execute branch (B/BL). Returns cycles."""
     cdef unsigned int link
     cdef unsigned int offset_raw
@@ -451,7 +566,7 @@ cdef int _do_branch(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _do_branch_exchange(object cpu, unsigned int instruction):
+cdef int _do_branch_exchange(CPU cpu, unsigned int instruction):
     """Execute branch and exchange (BX). Returns cycles."""
     cdef unsigned int rn, addr
     rn = instruction & 0xF
@@ -467,7 +582,7 @@ cdef int _do_branch_exchange(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _do_swi(object cpu, unsigned int instruction):
+cdef int _do_swi(CPU cpu, unsigned int instruction):
     """Execute software interrupt (SWI). Uses HLE BIOS if no BIOS loaded."""
     cdef unsigned int comment, next_pc
     comment = (instruction >> 16) & 0xFF  # ARM SWI number is bits 23-16
@@ -475,7 +590,7 @@ cdef int _do_swi(object cpu, unsigned int instruction):
     # Check if real BIOS is loaded (non-zero data at vector)
     if cpu.memory.read32(VECTOR_SWI) != 0:
         # Real BIOS path
-        if cpu.mode != MODE_SVC:
+        if (cpu.cpsr & 0x1F) != MODE_SVC:
             cpu.spsr[MODE_SVC] = cpu.cpsr
         next_pc = (cpu.registers[PC] - 4) & MASK_32
         cpu.switch_mode(MODE_SVC)
@@ -487,7 +602,7 @@ cdef int _do_swi(object cpu, unsigned int instruction):
         # HLE BIOS — handle in Python
         from gba.bios import handle_swi
         # SWI enters SVC mode with saved state
-        if cpu.mode != MODE_SVC:
+        if (cpu.cpsr & 0x1F) != MODE_SVC:
             cpu.spsr[MODE_SVC] = cpu.cpsr
         next_pc = (cpu.registers[PC] - 4) & MASK_32
         cpu.switch_mode(MODE_SVC)
@@ -499,7 +614,7 @@ cdef int _do_swi(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _do_swap(object cpu, unsigned int instruction):
+cdef int _do_swap(CPU cpu, unsigned int instruction):
     """Execute single data swap (SWP/SWPB). Returns cycles."""
     cdef unsigned int byte_swap, rn_idx, rd_idx, rm_idx
     cdef unsigned int address, temp
@@ -523,7 +638,7 @@ cdef int _do_swap(object cpu, unsigned int instruction):
     return 4
 
 
-cdef int _do_msr(object cpu, unsigned int instruction):
+cdef int _do_msr(CPU cpu, unsigned int instruction):
     """Execute MSR (write to CPSR/SPSR). Returns cycles."""
     cdef unsigned int use_spsr, is_immediate, field_mask_bits
     cdef unsigned int mask, imm, rotate, value, rm, old_val
@@ -542,7 +657,7 @@ cdef int _do_msr(object cpu, unsigned int instruction):
     if field_mask_bits & 0x1:  # Control field
         mask |= 0x000000FF
 
-    if cpu.mode == MODE_USR:
+    if (cpu.cpsr & 0x1F) == MODE_USR:
         mask &= 0xFF000000
 
     if is_immediate:
@@ -551,15 +666,15 @@ cdef int _do_msr(object cpu, unsigned int instruction):
         if rotate == 0:
             value = imm
         else:
-            value, _ = cpu.rotate_right(imm, rotate)
+            value, _ = _ror(imm, rotate)
     else:
         rm = instruction & 0xF
         value = cpu.registers[rm]
 
     if use_spsr:
-        if cpu.mode != MODE_USR:
-            old_val = cpu.spsr[cpu.mode]
-            cpu.spsr[cpu.mode] = (old_val & ~mask) | (value & mask)
+        if (cpu.cpsr & 0x1F) != MODE_USR:
+            old_val = cpu.spsr[cpu.cpsr & 0x1F]
+            cpu.spsr[cpu.cpsr & 0x1F] = (old_val & ~mask) | (value & mask)
     else:
         old_val = cpu.cpsr
         cpu.cpsr = (old_val & ~mask) | (value & mask)
@@ -567,7 +682,7 @@ cdef int _do_msr(object cpu, unsigned int instruction):
     return 1
 
 
-cdef int _do_mrs(object cpu, unsigned int instruction):
+cdef int _do_mrs(CPU cpu, unsigned int instruction):
     """Execute MRS (read CPSR/SPSR to register). Returns cycles."""
     cdef unsigned int use_spsr, rd_idx
 
@@ -575,8 +690,8 @@ cdef int _do_mrs(object cpu, unsigned int instruction):
     rd_idx = (instruction >> 12) & 0xF
 
     if use_spsr:
-        if cpu.mode != MODE_USR:
-            cpu.registers[rd_idx] = cpu.spsr[cpu.mode]
+        if (cpu.cpsr & 0x1F) != MODE_USR:
+            cpu.registers[rd_idx] = cpu.spsr[cpu.cpsr & 0x1F]
         else:
             cpu.registers[rd_idx] = cpu.cpsr
     else:
@@ -585,7 +700,7 @@ cdef int _do_mrs(object cpu, unsigned int instruction):
     return 1
 
 
-def execute_arm(object cpu, unsigned int instruction):
+def execute_arm(CPU cpu, unsigned int instruction):
     """
     Decode and execute a 32-bit ARM instruction.
 
@@ -599,7 +714,7 @@ def execute_arm(object cpu, unsigned int instruction):
     cdef unsigned int cond
 
     cond = (instruction >> 28) & 0xF
-    if not cpu.check_condition(cond):
+    if not _check_cond(cpu.cpsr, cond):
         return 1
 
     # Check for BX (0x012FFF1x)
@@ -651,7 +766,7 @@ def execute_arm(object cpu, unsigned int instruction):
         return _do_data_processing(cpu, instruction)
 
     # Undefined instruction
-    if cpu.mode != MODE_UND:
+    if (cpu.cpsr & 0x1F) != MODE_UND:
         cpu.spsr[MODE_UND] = cpu.cpsr
     cpu.switch_mode(MODE_UND)
     cpu.registers[LR] = (cpu.registers[PC] - 4) & MASK_32

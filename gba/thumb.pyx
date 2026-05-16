@@ -2,6 +2,7 @@
 """Thumb (16-bit) instruction decoder/executor for GBA ARM7TDMI emulator."""
 
 cimport cython
+from gba.cpu cimport CPU
 
 from gba.constants import (
     MODE_SVC, SP, LR, PC,
@@ -14,6 +15,52 @@ cdef inline int _sign_extend(int value, int bits):
     if value & (1 << (bits - 1)):
         value -= 1 << bits
     return value
+
+
+cdef inline tuple _lsl(unsigned int val, int amount):
+    cdef unsigned int carry, result
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    if amount < 32:
+        carry = (val >> (32 - amount)) & 1
+        result = (val << amount) & 0xFFFFFFFF
+        return result, carry
+    if amount == 32: return 0, val & 1
+    return 0, 0
+
+cdef inline tuple _lsr(unsigned int val, int amount):
+    cdef unsigned int carry, result
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    if amount < 32:
+        carry = (val >> (amount - 1)) & 1
+        result = val >> amount
+        return result, carry
+    if amount == 32: return 0, (val >> 31) & 1
+    return 0, 0
+
+cdef inline tuple _asr(unsigned int val, int amount):
+    cdef unsigned int carry, result
+    cdef long long signed_val
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    signed_val = <long long>val - 0x100000000 if val & 0x80000000 else <long long>val
+    if amount < 32:
+        carry = (val >> (amount - 1)) & 1
+        result = (<long long>signed_val >> amount) & 0xFFFFFFFF
+        return result, carry
+    if val & 0x80000000: return 0xFFFFFFFF, 1
+    return 0, 0
+
+cdef inline tuple _ror(unsigned int val, int amount):
+    cdef unsigned int result, carry
+    val &= 0xFFFFFFFF
+    if amount == 0: return val, 0
+    amount &= 31
+    if amount == 0: return val, (val >> 31) & 1
+    result = ((val >> amount) | (val << (32 - amount))) & 0xFFFFFFFF
+    carry = (result >> 31) & 1
+    return result, carry
 
 
 cdef inline tuple _add_with_carry(unsigned int a, unsigned int b, int carry=0):
@@ -48,9 +95,9 @@ cdef inline tuple _sub_with_carry(unsigned int a, unsigned int b, int carry=1):
     return result, carry_out, overflow
 
 
-cdef int _format1_shifted_register(object cpu, unsigned int instruction):
+cdef int _format1_shifted_register(CPU cpu, unsigned int instruction):
     """Format 1: Move shifted register."""
-    cdef unsigned int op, offset5, rs, rd, rs_val, result
+    cdef unsigned int op, offset5, rs, rd, rs_val, result, cpsr
     cdef int carry_out
 
     op = (instruction >> 11) & 0x3
@@ -63,30 +110,33 @@ cdef int _format1_shifted_register(object cpu, unsigned int instruction):
     if op == 0:  # LSL
         if offset5 == 0:
             result = rs_val
-            carry_out = cpu.c
+            carry_out = (cpu.cpsr >> 29) & 1
         else:
-            result, carry_out = cpu.logical_shift_left(rs_val, offset5)
+            result, carry_out = _lsl(rs_val, offset5)
     elif op == 1:  # LSR
         if offset5 == 0:  # LSR #32
-            result, carry_out = cpu.logical_shift_right(rs_val, 32)
+            result, carry_out = _lsr(rs_val, 32)
         else:
-            result, carry_out = cpu.logical_shift_right(rs_val, offset5)
+            result, carry_out = _lsr(rs_val, offset5)
     else:  # op == 2, ASR
         if offset5 == 0:  # ASR #32
-            result, carry_out = cpu.arithmetic_shift_right(rs_val, 32)
+            result, carry_out = _asr(rs_val, 32)
         else:
-            result, carry_out = cpu.arithmetic_shift_right(rs_val, offset5)
+            result, carry_out = _asr(rs_val, offset5)
 
     cpu.registers[rd] = result & MASK_32
-    cpu.set_nz(result)
-    cpu.c = carry_out != 0
+    cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30) | (1 << 29))
+    if result & 0x80000000: cpsr |= (1 << 31)
+    if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+    if carry_out: cpsr |= (1 << 29)
+    cpu.cpsr = cpsr
 
     return 1
 
 
-cdef int _format2_add_sub(object cpu, unsigned int instruction):
+cdef int _format2_add_sub(CPU cpu, unsigned int instruction):
     """Format 2: Add/subtract."""
-    cdef unsigned int is_imm, is_sub, rn_or_imm, rs, rd, rs_val, operand2, result
+    cdef unsigned int is_imm, is_sub, rn_or_imm, rs, rd, rs_val, operand2, result, cpsr
     cdef bint carry, overflow
 
     is_imm = (instruction >> 10) & 1
@@ -104,16 +154,19 @@ cdef int _format2_add_sub(object cpu, unsigned int instruction):
         result, carry, overflow = _add_with_carry(rs_val, operand2)
 
     cpu.registers[rd] = result
-    cpu.set_nz(result)
-    cpu.c = carry
-    cpu.v = overflow
+    cpsr = cpu.cpsr & 0x0FFFFFFF
+    if result & 0x80000000: cpsr |= (1 << 31)
+    if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+    if carry: cpsr |= (1 << 29)
+    if overflow: cpsr |= (1 << 28)
+    cpu.cpsr = cpsr
 
     return 1
 
 
-cdef int _format3_immediate(object cpu, unsigned int instruction):
+cdef int _format3_immediate(CPU cpu, unsigned int instruction):
     """Format 3: Move/compare/add/subtract immediate."""
-    cdef unsigned int op, rd, imm8, rd_val, result
+    cdef unsigned int op, rd, imm8, rd_val, result, cpsr
     cdef bint carry, overflow
 
     op = (instruction >> 11) & 0x3
@@ -122,34 +175,46 @@ cdef int _format3_immediate(object cpu, unsigned int instruction):
 
     if op == 0:  # MOV
         cpu.registers[rd] = imm8
-        cpu.set_nz(imm8)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if imm8 & 0x80000000: cpsr |= (1 << 31)
+        if (imm8 & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
     elif op == 1:  # CMP
         rd_val = cpu.registers[rd]
         result, carry, overflow = _sub_with_carry(rd_val, imm8)
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     elif op == 2:  # ADD
         rd_val = cpu.registers[rd]
         result, carry, overflow = _add_with_carry(rd_val, imm8)
         cpu.registers[rd] = result
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     else:  # op == 3, SUB
         rd_val = cpu.registers[rd]
         result, carry, overflow = _sub_with_carry(rd_val, imm8)
         cpu.registers[rd] = result
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
 
     return 1
 
 
-cdef int _format4_alu(object cpu, unsigned int instruction):
+cdef int _format4_alu(CPU cpu, unsigned int instruction):
     """Format 4: ALU operations."""
-    cdef unsigned int op, rs, rd, rs_val, rd_val, result, shift_amount
+    cdef unsigned int op, rs, rd, rs_val, rd_val, result, shift_amount, cpsr
     cdef int carry_in
     cdef bint carry_out, carry, overflow
 
@@ -163,107 +228,155 @@ cdef int _format4_alu(object cpu, unsigned int instruction):
     if op == 0x0:  # AND
         result = rd_val & rs_val
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
     elif op == 0x1:  # EOR
         result = rd_val ^ rs_val
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
     elif op == 0x2:  # LSL
         shift_amount = rs_val & 0xFF
         if shift_amount == 0:
             result = rd_val
-            carry_out = cpu.c
+            carry_out = (cpu.cpsr >> 29) & 1
         else:
-            result, carry_out = cpu.logical_shift_left(rd_val, shift_amount)
+            result, carry_out = _lsl(rd_val, shift_amount)
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
-        cpu.c = carry_out != 0
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30) | (1 << 29))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry_out: cpsr |= (1 << 29)
+        cpu.cpsr = cpsr
     elif op == 0x3:  # LSR
         shift_amount = rs_val & 0xFF
         if shift_amount == 0:
             result = rd_val
-            carry_out = cpu.c
+            carry_out = (cpu.cpsr >> 29) & 1
         else:
-            result, carry_out = cpu.logical_shift_right(rd_val, shift_amount)
+            result, carry_out = _lsr(rd_val, shift_amount)
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
-        cpu.c = carry_out != 0
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30) | (1 << 29))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry_out: cpsr |= (1 << 29)
+        cpu.cpsr = cpsr
     elif op == 0x4:  # ASR
         shift_amount = rs_val & 0xFF
         if shift_amount == 0:
             result = rd_val
-            carry_out = cpu.c
+            carry_out = (cpu.cpsr >> 29) & 1
         else:
-            result, carry_out = cpu.arithmetic_shift_right(rd_val, shift_amount)
+            result, carry_out = _asr(rd_val, shift_amount)
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
-        cpu.c = carry_out != 0
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30) | (1 << 29))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry_out: cpsr |= (1 << 29)
+        cpu.cpsr = cpsr
     elif op == 0x5:  # ADC
-        carry_in = 1 if cpu.c else 0
+        carry_in = 1 if (cpu.cpsr >> 29) & 1 else 0
         result, carry, overflow = _add_with_carry(rd_val, rs_val, carry_in)
         cpu.registers[rd] = result
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     elif op == 0x6:  # SBC
-        carry_in = 1 if cpu.c else 0
+        carry_in = 1 if (cpu.cpsr >> 29) & 1 else 0
         result, carry, overflow = _sub_with_carry(rd_val, rs_val, carry_in)
         cpu.registers[rd] = result
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     elif op == 0x7:  # ROR
         shift_amount = rs_val & 0xFF
         if shift_amount == 0:
             result = rd_val
-            carry_out = cpu.c
+            carry_out = (cpu.cpsr >> 29) & 1
         else:
-            result, carry_out = cpu.rotate_right(rd_val, shift_amount)
+            result, carry_out = _ror(rd_val, shift_amount)
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
-        cpu.c = carry_out != 0
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30) | (1 << 29))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry_out: cpsr |= (1 << 29)
+        cpu.cpsr = cpsr
     elif op == 0x8:  # TST
         result = rd_val & rs_val
-        cpu.set_nz(result)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
     elif op == 0x9:  # NEG
         result, carry, overflow = _sub_with_carry(0, rs_val)
         cpu.registers[rd] = result
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     elif op == 0xA:  # CMP
         result, carry, overflow = _sub_with_carry(rd_val, rs_val)
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     elif op == 0xB:  # CMN
         result, carry, overflow = _add_with_carry(rd_val, rs_val)
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     elif op == 0xC:  # ORR
         result = rd_val | rs_val
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
     elif op == 0xD:  # MUL
         result = rd_val * rs_val
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
     elif op == 0xE:  # BIC
         result = rd_val & ~rs_val
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
     else:  # op == 0xF, MVN
         result = ~rs_val
         cpu.registers[rd] = result & MASK_32
-        cpu.set_nz(result)
+        cpsr = cpu.cpsr & ~((1 << 31) | (1 << 30))
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        cpu.cpsr = cpsr
 
     return 1
 
 
-cdef int _format5_hi_reg_bx(object cpu, unsigned int instruction):
+cdef int _format5_hi_reg_bx(CPU cpu, unsigned int instruction):
     """Format 5: Hi register operations/branch exchange."""
-    cdef unsigned int op, h1, h2, rs, rd, rs_val, rd_val, result, target
+    cdef unsigned int op, h1, h2, rs, rd, rs_val, rd_val, result, target, cpsr
     cdef bint carry, overflow
 
     op = (instruction >> 8) & 0x3
@@ -282,9 +395,12 @@ cdef int _format5_hi_reg_bx(object cpu, unsigned int instruction):
     elif op == 1:  # CMP (update flags)
         rd_val = cpu.registers[rd]
         result, carry, overflow = _sub_with_carry(rd_val, rs_val)
-        cpu.set_nz(result)
-        cpu.c = carry
-        cpu.v = overflow
+        cpsr = cpu.cpsr & 0x0FFFFFFF
+        if result & 0x80000000: cpsr |= (1 << 31)
+        if (result & 0xFFFFFFFF) == 0: cpsr |= (1 << 30)
+        if carry: cpsr |= (1 << 29)
+        if overflow: cpsr |= (1 << 28)
+        cpu.cpsr = cpsr
     elif op == 2:  # MOV (no flags)
         cpu.registers[rd] = rs_val & MASK_32
         if rd == PC:
@@ -302,7 +418,7 @@ cdef int _format5_hi_reg_bx(object cpu, unsigned int instruction):
     return 3 if op == 3 else 1
 
 
-cdef int _format6_pc_relative_load(object cpu, unsigned int instruction):
+cdef int _format6_pc_relative_load(CPU cpu, unsigned int instruction):
     """Format 6: PC-relative load."""
     cdef unsigned int rd, imm8, pc_val, address
 
@@ -318,7 +434,7 @@ cdef int _format6_pc_relative_load(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format7_load_store_reg(object cpu, unsigned int instruction):
+cdef int _format7_load_store_reg(CPU cpu, unsigned int instruction):
     """Format 7: Load/store with register offset."""
     cdef unsigned int load, byte, ro, rb, rd, address
 
@@ -344,7 +460,7 @@ cdef int _format7_load_store_reg(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format8_load_store_sign_ext(object cpu, unsigned int instruction):
+cdef int _format8_load_store_sign_ext(CPU cpu, unsigned int instruction):
     """Format 8: Load/store sign-extended byte/halfword."""
     cdef unsigned int op, ro, rb, rd, address, value
 
@@ -373,7 +489,7 @@ cdef int _format8_load_store_sign_ext(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format9_load_store_imm(object cpu, unsigned int instruction):
+cdef int _format9_load_store_imm(CPU cpu, unsigned int instruction):
     """Format 9: Load/store with immediate offset."""
     cdef unsigned int byte, load, offset5, rb, rd, address
 
@@ -402,7 +518,7 @@ cdef int _format9_load_store_imm(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format10_load_store_halfword(object cpu, unsigned int instruction):
+cdef int _format10_load_store_halfword(CPU cpu, unsigned int instruction):
     """Format 10: Load/store halfword."""
     cdef unsigned int load, offset5, rb, rd, address
 
@@ -421,7 +537,7 @@ cdef int _format10_load_store_halfword(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format11_sp_relative(object cpu, unsigned int instruction):
+cdef int _format11_sp_relative(CPU cpu, unsigned int instruction):
     """Format 11: SP-relative load/store."""
     cdef unsigned int load, rd, imm8, address
 
@@ -439,7 +555,7 @@ cdef int _format11_sp_relative(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format12_load_address(object cpu, unsigned int instruction):
+cdef int _format12_load_address(CPU cpu, unsigned int instruction):
     """Format 12: Load address."""
     cdef unsigned int is_sp, rd, imm8, pc_val
 
@@ -456,7 +572,7 @@ cdef int _format12_load_address(object cpu, unsigned int instruction):
     return 1
 
 
-cdef int _format13_add_offset_sp(object cpu, unsigned int instruction):
+cdef int _format13_add_offset_sp(CPU cpu, unsigned int instruction):
     """Format 13: Add offset to stack pointer."""
     cdef unsigned int sign, imm7, offset
 
@@ -472,7 +588,7 @@ cdef int _format13_add_offset_sp(object cpu, unsigned int instruction):
     return 1
 
 
-cdef int _format14_push_pop(object cpu, unsigned int instruction):
+cdef int _format14_push_pop(CPU cpu, unsigned int instruction):
     """Format 14: Push/pop registers."""
     cdef unsigned int load, pc_lr, rlist, address, count, temp_addr, i
 
@@ -506,7 +622,7 @@ cdef int _format14_push_pop(object cpu, unsigned int instruction):
     return 4
 
 
-cdef int _format15_multiple_load_store(object cpu, unsigned int instruction):
+cdef int _format15_multiple_load_store(CPU cpu, unsigned int instruction):
     """Format 15: Multiple load/store."""
     cdef unsigned int load, rb, rlist, address, i
 
@@ -533,7 +649,7 @@ cdef int _format15_multiple_load_store(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format16_conditional_branch(object cpu, unsigned int instruction):
+cdef int _format16_conditional_branch(CPU cpu, unsigned int instruction):
     """Format 16: Conditional branch."""
     cdef unsigned int cond, offset8
     cdef int offset
@@ -549,7 +665,7 @@ cdef int _format16_conditional_branch(object cpu, unsigned int instruction):
     return 1
 
 
-cdef int _format17_swi(object cpu, unsigned int instruction):
+cdef int _format17_swi(CPU cpu, unsigned int instruction):
     """Format 17: Software interrupt."""
     cdef unsigned int comment, next_pc
 
@@ -579,7 +695,7 @@ cdef int _format17_swi(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format18_unconditional_branch(object cpu, unsigned int instruction):
+cdef int _format18_unconditional_branch(CPU cpu, unsigned int instruction):
     """Format 18: Unconditional branch."""
     cdef unsigned int offset11
     cdef int offset
@@ -591,7 +707,7 @@ cdef int _format18_unconditional_branch(object cpu, unsigned int instruction):
     return 3
 
 
-cdef int _format19_long_branch(object cpu, unsigned int instruction):
+cdef int _format19_long_branch(CPU cpu, unsigned int instruction):
     """Format 19: Long branch with link."""
     cdef unsigned int h, offset11, temp
     cdef int offset
@@ -612,7 +728,7 @@ cdef int _format19_long_branch(object cpu, unsigned int instruction):
     return 3
 
 
-def execute_thumb(object cpu, unsigned int instruction):
+def execute_thumb(CPU cpu, unsigned int instruction):
     """
     Decode and execute a 16-bit Thumb instruction.
 
