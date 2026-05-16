@@ -14,7 +14,7 @@ from gba.emulator import Emulator
 SCREEN_WIDTH: int = 240
 SCREEN_HEIGHT: int = 160
 AUDIO_SAMPLE_RATE: int = 32768
-AUDIO_BUFFER_SIZE: int = 512
+AUDIO_BUFFER_SIZE: int = 1024
 
 
 def main() -> None:
@@ -97,10 +97,12 @@ def main() -> None:
                 sample_data = emu.apu.flush_samples()
                 if sample_data and len(sample_data) >= 4:
                     snd = pygame.mixer.Sound(buffer=sample_data)
+                    # Only play/queue if channel is free — never block
                     if not audio_channel.get_busy():
                         audio_channel.play(snd)
-                    else:
+                    elif audio_channel.get_queue() is None:
                         audio_channel.queue(snd)
+                    # else: drop this frame's audio to avoid blocking
             except Exception:
                 pass  # Don't let audio errors break emulation
 
