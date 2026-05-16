@@ -51,8 +51,13 @@ def main() -> None:
                 latency='low',
             )
             sd_stream.start()
+        except ImportError:
+            print("WARNING: sounddevice not installed — audio disabled. "
+                  "Install with: pip install sounddevice")
+            sd_stream = None
+            audio_enabled = False
         except Exception as e:
-            print(f"Audio init failed: {e}")
+            print(f"WARNING: Audio init failed: {e}")
             sd_stream = None
             audio_enabled = False
 
