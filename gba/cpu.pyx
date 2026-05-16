@@ -1,8 +1,7 @@
+# cython: boundscheck=False, wraparound=False, cdivision=True
 """ARM7TDMI CPU core for the GBA emulator."""
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
+cimport cython
 
 from gba.arm import execute_arm
 from gba.thumb import execute_thumb
@@ -16,9 +15,6 @@ from gba.constants import (
     REG_IE, REG_IF, REG_IME,
 )
 
-if TYPE_CHECKING:
-    from typing import Any
-
 
 # Modes that have banked r13/r14
 _BANKED_MODES = (MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_ABT, MODE_UND)
@@ -27,20 +23,86 @@ _BANKED_MODES = (MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_ABT, MODE_UND)
 _FIQ_BANKED = (MODE_FIQ,)
 
 
+# ─── Module-level cdef shift operations ─────────────────────────────────
+
+cdef inline tuple logical_shift_left(unsigned int val, int amount):
+    """Logical shift left. Returns (result, carry_out)."""
+    cdef unsigned int carry, result
+    val &= MASK_32
+    if amount == 0:
+        return val, 0
+    if amount < 32:
+        carry = (val >> (32 - amount)) & 1
+        result = (val << amount) & MASK_32
+        return result, carry
+    if amount == 32:
+        return 0, val & 1
+    return 0, 0
+
+
+cdef inline tuple logical_shift_right(unsigned int val, int amount):
+    """Logical shift right. Returns (result, carry_out)."""
+    cdef unsigned int carry, result
+    val &= MASK_32
+    if amount == 0:
+        return val, 0
+    if amount < 32:
+        carry = (val >> (amount - 1)) & 1
+        result = val >> amount
+        return result, carry
+    if amount == 32:
+        return 0, (val >> 31) & 1
+    return 0, 0
+
+
+cdef inline tuple arithmetic_shift_right(unsigned int val, int amount):
+    """Arithmetic shift right. Returns (result, carry_out)."""
+    cdef unsigned int carry, result
+    cdef long long signed_val
+    val &= MASK_32
+    if amount == 0:
+        return val, 0
+    if val & 0x80000000:
+        signed_val = <long long>val - 0x100000000
+    else:
+        signed_val = <long long>val
+    if amount < 32:
+        carry = (val >> (amount - 1)) & 1
+        result = (<long long>signed_val >> amount) & MASK_32
+        return result, carry
+    if val & 0x80000000:
+        return MASK_32, 1
+    return 0, 0
+
+
+cdef inline tuple rotate_right(unsigned int val, int amount):
+    """Rotate right. Returns (result, carry_out)."""
+    cdef unsigned int result, carry
+    val &= MASK_32
+    if amount == 0:
+        return val, 0
+    amount &= 31
+    if amount == 0:
+        return val, (val >> 31) & 1
+    result = ((val >> amount) | (val << (32 - amount))) & MASK_32
+    carry = (result >> 31) & 1
+    return result, carry
+
+
 class CPU:
     """ARM7TDMI processor emulation."""
 
-    def __init__(self, memory: Any) -> None:
+    def __init__(self, memory):
         self.memory = memory
 
         # 16 general-purpose registers r0-r15
-        self.registers: list[int] = [0] * 16
+        self.registers = [0] * 16
 
         # Current Program Status Register
-        self.cpsr: int = MODE_SYS | (1 << CPSR_I_BIT)  # System mode, IRQs disabled
+        self.cpsr = MODE_SYS | (1 << CPSR_I_BIT)  # System mode, IRQs disabled
 
         # Saved Program Status Registers (one per privileged mode)
-        self.spsr: dict[int, int] = {
+        self.spsr = {
             MODE_FIQ: 0,
             MODE_IRQ: 0,
             MODE_SVC: 0,
@@ -50,14 +112,14 @@ class CPU:
 
         # Banked r13 (SP) and r14 (LR) for each mode
         # USR and SYS share the same bank (keyed by MODE_USR)
-        self.banked_sp: dict[int, int] = {m: 0 for m in _BANKED_MODES}
-        self.banked_lr: dict[int, int] = {m: 0 for m in _BANKED_MODES}
+        self.banked_sp = {m: 0 for m in _BANKED_MODES}
+        self.banked_lr = {m: 0 for m in _BANKED_MODES}
         self.banked_sp[MODE_USR] = 0
         self.banked_lr[MODE_USR] = 0
 
         # Banked r8-r12 for FIQ (and the corresponding "non-FIQ" copies)
-        self.banked_fiq_r8_r12: list[int] = [0] * 5   # FIQ's r8-r12
-        self.banked_usr_r8_r12: list[int] = [0] * 5   # non-FIQ r8-r12
+        self.banked_fiq_r8_r12 = [0] * 5   # FIQ's r8-r12
+        self.banked_usr_r8_r12 = [0] * 5   # non-FIQ r8-r12
 
         # Default SP and PC
         self.registers[SP] = DEFAULT_SP
@@ -67,87 +129,88 @@ class CPU:
         self.banked_sp[MODE_USR] = DEFAULT_SP
 
         # Halted state (set by HALT, cleared by interrupt)
-        self.halted: bool = False
+        self.halted = False
 
         # Optional reference to I/O registers for IME/IE/IF
-        self.io: Any = None
+        self.io = None
 
         # Cycle counter
-        self.cycles: int = 0
+        self.cycles = 0
 
     # ─── CPSR flag properties ────────────────────────────────────────────
 
     @property
-    def n(self) -> bool:
+    def n(self):
         return bool(self.cpsr & (1 << CPSR_N_BIT))
 
     @n.setter
-    def n(self, value: bool) -> None:
+    def n(self, value):
         if value:
             self.cpsr |= 1 << CPSR_N_BIT
         else:
             self.cpsr &= ~(1 << CPSR_N_BIT)
 
     @property
-    def z(self) -> bool:
+    def z(self):
         return bool(self.cpsr & (1 << CPSR_Z_BIT))
 
     @z.setter
-    def z(self, value: bool) -> None:
+    def z(self, value):
         if value:
             self.cpsr |= 1 << CPSR_Z_BIT
         else:
             self.cpsr &= ~(1 << CPSR_Z_BIT)
 
     @property
-    def c(self) -> bool:
+    def c(self):
         return bool(self.cpsr & (1 << CPSR_C_BIT))
 
     @c.setter
-    def c(self, value: bool) -> None:
+    def c(self, value):
         if value:
             self.cpsr |= 1 << CPSR_C_BIT
         else:
             self.cpsr &= ~(1 << CPSR_C_BIT)
 
     @property
-    def v(self) -> bool:
+    def v(self):
         return bool(self.cpsr & (1 << CPSR_V_BIT))
 
     @v.setter
-    def v(self, value: bool) -> None:
+    def v(self, value):
         if value:
             self.cpsr |= 1 << CPSR_V_BIT
         else:
             self.cpsr &= ~(1 << CPSR_V_BIT)
 
     @property
-    def thumb(self) -> bool:
+    def thumb(self):
         return bool(self.cpsr & (1 << CPSR_T_BIT))
 
     @property
-    def irq_disabled(self) -> bool:
+    def irq_disabled(self):
         return bool(self.cpsr & (1 << CPSR_I_BIT))
 
     @property
-    def fiq_disabled(self) -> bool:
+    def fiq_disabled(self):
         return bool(self.cpsr & (1 << CPSR_F_BIT))
 
     @property
-    def mode(self) -> int:
+    def mode(self):
         return self.cpsr & 0x1F
 
     # ─── Flag helpers ────────────────────────────────────────────────────
 
-    def set_nz(self, value: int) -> None:
+    def set_nz(self, value):
         """Set N and Z flags based on a 32-bit result value."""
-        value &= MASK_32
-        self.n = bool(value & 0x80000000)
-        self.z = value == 0
+        cdef unsigned int v
+        v = <unsigned int>(value & MASK_32)
+        self.n = bool(v & 0x80000000)
+        self.z = v == 0
 
     # ─── Condition evaluation ────────────────────────────────────────────
 
-    def check_condition(self, cond: int) -> bool:
+    def check_condition(self, unsigned int cond):
         """Evaluate an ARM condition code (bits 31-28 of an ARM instruction).
 
         Returns True if the condition passes.
@@ -187,8 +250,9 @@ class CPU:
 
     # ─── Mode switching ──────────────────────────────────────────────────
 
-    def switch_mode(self, new_mode: int) -> None:
+    def switch_mode(self, new_mode):
         """Bank current registers and load the new mode's banked registers."""
+        cdef int old_mode, i
         old_mode = self.mode
         if old_mode == new_mode:
             # Just update CPSR mode bits (no banking needed)
@@ -218,31 +282,52 @@ class CPU:
         if new_mode in _BANKED_MODES or new_mode == MODE_USR or new_mode == MODE_SYS:
             self._load_banked(new_mode)
 
-    def _save_banked(self, mode: int) -> None:
+    def _save_banked(self, mode):
         """Save current SP/LR into the bank for the given mode."""
+        cdef int key
         key = self._bank_key(mode)
         if key in self.banked_sp:
             self.banked_sp[key] = self.registers[SP]
             self.banked_lr[key] = self.registers[LR]
 
-    def _load_banked(self, mode: int) -> None:
+    def _load_banked(self, mode):
         """Load SP/LR from the bank for the given mode."""
+        cdef int key
         key = self._bank_key(mode)
         if key in self.banked_sp:
             self.registers[SP] = self.banked_sp[key]
             self.registers[LR] = self.banked_lr[key]
 
     @staticmethod
-    def _bank_key(mode: int) -> int:
+    def _bank_key(int mode):
         """USR and SYS share the same SP/LR bank."""
         if mode == MODE_SYS:
             return MODE_USR
         return mode
 
+    # ─── Shift operation wrappers (delegate to module-level cdef) ────────
+
+    @staticmethod
+    def logical_shift_left(unsigned int val, int amount):
+        return logical_shift_left(val, amount)
+
+    @staticmethod
+    def logical_shift_right(unsigned int val, int amount):
+        return logical_shift_right(val, amount)
+
+    @staticmethod
+    def arithmetic_shift_right(unsigned int val, int amount):
+        return arithmetic_shift_right(val, amount)
+
+    @staticmethod
+    def rotate_right(unsigned int val, int amount):
+        return rotate_right(val, amount)
+
     # ─── Interrupt handling ──────────────────────────────────────────────
 
-    def check_interrupts(self) -> None:
+    def check_interrupts(self):
         """Check and raise IRQ if conditions are met."""
+        cdef unsigned int ime, ie, if_
         if self.irq_disabled:
             return
         if self.io is None:
@@ -255,8 +340,10 @@ class CPU:
         if ie & if_:
             self.raise_irq()
 
-    def raise_irq(self) -> None:
+    def raise_irq(self):
         """Raise an IRQ exception."""
+        cdef unsigned int lr_val, ie, if_, fired, old_bios_if
+        cdef unsigned int bios_if_addr
         # Save CPSR to SPSR_irq
         self.spsr[MODE_IRQ] = self.cpsr
 
@@ -276,9 +363,6 @@ class CPU:
             self.registers[PC] = VECTOR_IRQ
         else:
             # HLE IRQ: emulate what the BIOS IRQ handler does
-            #  1. Call user IRQ handler at address stored in [0x03FFFFFC]
-            #  2. Acknowledge IF bits that matched IE
-            #  3. Return to interrupted code
             if self.io is not None:
                 ie = self.io.read16(0x200)
                 if_ = self.io.read16(0x202)
@@ -291,76 +375,13 @@ class CPU:
                 self.memory.write16(bios_if_addr, old_bios_if | fired)
             # Don't change mode/PC — just acknowledge and continue
 
-    # ─── Shift operations ────────────────────────────────────────────────
-
-    @staticmethod
-    def logical_shift_left(val: int, amount: int) -> tuple[int, int]:
-        """Logical shift left. Returns (result, carry_out)."""
-        val &= MASK_32
-        if amount == 0:
-            return val, 0
-        if amount < 32:
-            carry = (val >> (32 - amount)) & 1
-            result = (val << amount) & MASK_32
-            return result, carry
-        if amount == 32:
-            return 0, val & 1
-        # amount > 32
-        return 0, 0
-
-    @staticmethod
-    def logical_shift_right(val: int, amount: int) -> tuple[int, int]:
-        """Logical shift right. Returns (result, carry_out)."""
-        val &= MASK_32
-        if amount == 0:
-            return val, 0
-        if amount < 32:
-            carry = (val >> (amount - 1)) & 1
-            result = val >> amount
-            return result, carry
-        if amount == 32:
-            return 0, (val >> 31) & 1
-        # amount > 32
-        return 0, 0
-
-    @staticmethod
-    def arithmetic_shift_right(val: int, amount: int) -> tuple[int, int]:
-        """Arithmetic shift right. Returns (result, carry_out)."""
-        val &= MASK_32
-        if amount == 0:
-            return val, 0
-        # Convert to signed for ASR
-        if val & 0x80000000:
-            signed_val = val - 0x100000000
-        else:
-            signed_val = val
-        if amount < 32:
-            carry = (val >> (amount - 1)) & 1
-            result = (signed_val >> amount) & MASK_32
-            return result, carry
-        # amount >= 32: result is all sign bits
-        if val & 0x80000000:
-            return MASK_32, 1
-        return 0, 0
-
-    @staticmethod
-    def rotate_right(val: int, amount: int) -> tuple[int, int]:
-        """Rotate right. Returns (result, carry_out)."""
-        val &= MASK_32
-        if amount == 0:
-            return val, 0
-        amount &= 31
-        if amount == 0:
-            # Rotate by 32 — result is same, carry is bit 31
-            return val, (val >> 31) & 1
-        result = ((val >> amount) | (val << (32 - amount))) & MASK_32
-        carry = (result >> 31) & 1
-        return result, carry
-
     # ─── Main step ───────────────────────────────────────────────────────
 
-    def step(self) -> int:
+    def step(self):
         """Fetch, decode, and execute one instruction. Returns cycles consumed."""
+        cdef unsigned int pc, instruction
+        cdef int cycles
+
         if self.halted:
             return 1
 

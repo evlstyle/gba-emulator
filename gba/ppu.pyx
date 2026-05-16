@@ -1,12 +1,11 @@
+# cython: boundscheck=False, wraparound=False, cdivision=True
 """GBA PPU (Pixel Processing Unit) — scanline-based graphics renderer.
 
 Renders 240x160 visible pixels at ~60 fps. Supports tile modes (0-2),
 bitmap modes (3-5), sprites, and priority compositing.
 """
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
+cimport cython
 
 from gba.constants import (
     DMA_TRIGGER_HBLANK,
@@ -27,13 +26,10 @@ from gba.constants import (
     TOTAL_LINES,
 )
 
-if TYPE_CHECKING:
-    pass
-
 # ---------------------------------------------------------------------------
 # Sprite size lookup: (shape, size) -> (width, height)
 # ---------------------------------------------------------------------------
-_SPRITE_SIZES: dict[tuple[int, int], tuple[int, int]] = {
+_SPRITE_SIZES = {
     # shape 0 — square
     (0, 0): (8, 8),
     (0, 1): (16, 16),
@@ -52,7 +48,7 @@ _SPRITE_SIZES: dict[tuple[int, int], tuple[int, int]] = {
 }
 
 # BG screen sizes for regular (non-affine) backgrounds
-_REG_BG_SIZES: list[tuple[int, int]] = [
+_REG_BG_SIZES = [
     (256, 256),
     (512, 256),
     (256, 512),
@@ -60,45 +56,77 @@ _REG_BG_SIZES: list[tuple[int, int]] = [
 ]
 
 # Affine BG screen sizes (in pixels)
-_AFF_BG_SIZES: list[int] = [128, 256, 512, 1024]
+_AFF_BG_SIZES = [128, 256, 512, 1024]
 
 # Pre-computed 5-bit → 8-bit LUT
-_5TO8: list[int] = [(c << 3) | (c >> 2) for c in range(32)]
+_5TO8 = [(c << 3) | (c >> 2) for c in range(32)]
+
+
+# ------------------------------------------------------------------
+# Module-level cdef helper functions
+# ------------------------------------------------------------------
+
+cdef inline int _to_signed16(int v):
+    return v - 0x10000 if v >= 0x8000 else v
+
+cdef inline int _to_signed28(int v):
+    """GBA affine reference points are 28-bit signed (27.8 fixed)."""
+    if v & 0x08000000:
+        return v - 0x10000000
+    return v & 0x0FFFFFFF
+
+cdef int _read_tile_pixel_c(
+    bytearray vram,
+    unsigned int tile_base,
+    unsigned int tile_num,
+    unsigned int x,
+    unsigned int y,
+    unsigned int palette_mode,
+    unsigned int palette_num,
+):
+    """Read a single pixel's palette index from tile data in VRAM."""
+    cdef unsigned int addr, byte_val
+    if palette_mode == 0:
+        # 4bpp: 32 bytes per tile
+        addr = tile_base + tile_num * 32 + y * 4 + x // 2
+        if addr >= <unsigned int>len(vram):
+            return 0
+        byte_val = vram[addr]
+        return (byte_val >> 4) & 0x0F if (x & 1) else byte_val & 0x0F
+    else:
+        # 8bpp: 64 bytes per tile
+        addr = tile_base + tile_num * 64 + y * 8 + x
+        if addr >= <unsigned int>len(vram):
+            return 0
+        return vram[addr]
+
+cdef int _oam_affine_param_c(bytearray oam, unsigned int group, unsigned int index):
+    """Read a 16-bit signed affine parameter from OAM rotation data."""
+    cdef unsigned int addr, val
+    addr = group * 32 + 6 + index * 8
+    val = oam[addr] | (oam[addr + 1] << 8)
+    return val - 0x10000 if val >= 0x8000 else val
 
 
 class PPU:
     """Scanline-based Pixel Processing Unit for the GBA."""
 
-    __slots__ = (
-        "framebuffer",
-        "cycle_counter",
-        "memory",
-        "io",
-        "dma",
-        "_in_hblank",
-        "_line_buffers",
-        "_sprite_buffer",
-        "_sprite_priority",
-    )
-
-    def __init__(self, memory: object, io: object) -> None:
+    def __init__(self, object memory, object io):
         self.memory = memory
         self.io = io
 
         # 240*160 pixels, 3 bytes each (R, G, B)
-        self.framebuffer: bytearray = bytearray(SCREEN_WIDTH * SCREEN_HEIGHT * 3)
+        self.framebuffer = bytearray(SCREEN_WIDTH * SCREEN_HEIGHT * 3)
 
-        self.cycle_counter: int = 0
-        self._in_hblank: bool = False
+        self.cycle_counter = 0
+        self._in_hblank = False
 
         # DMA controller reference (set by Emulator after construction)
-        self.dma: object = None
+        self.dma = None
 
         # Per-scanline working buffers — reused every line to avoid allocation.
-        # _line_buffers[bg] stores (color_index, priority) or None per pixel.
-        # We use simple lists for speed.
-        self._sprite_buffer: list[int] = [0] * SCREEN_WIDTH
-        self._sprite_priority: list[int] = [4] * SCREEN_WIDTH
+        self._sprite_buffer = [0] * SCREEN_WIDTH
+        self._sprite_priority = [4] * SCREEN_WIDTH
 
         # Initialize VCOUNT to TOTAL_LINES-1 so the first tick wraps to 0
         # and renders line 0 correctly.
@@ -109,7 +137,7 @@ class PPU:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def gba_to_rgb(color_16bit: int) -> tuple[int, int, int]:
+    def gba_to_rgb(color_16bit):
         """Convert a 15-bit GBA color (xBBBBBGGGGGRRRRR) to (R8, G8, B8)."""
         r = _5TO8[color_16bit & 0x1F]
         g = _5TO8[(color_16bit >> 5) & 0x1F]
@@ -117,21 +145,21 @@ class PPU:
         return (r, g, b)
 
     # ------------------------------------------------------------------
-    # I/O register helpers (thin wrappers to stay readable)
+    # I/O register helpers
     # ------------------------------------------------------------------
 
-    def _read_io16(self, offset: int) -> int:
+    def _read_io16(self, unsigned int offset):
         """Read a 16-bit I/O register. *offset* is relative to 0x0400_0000."""
-        regs: bytearray = self.io.data  # type: ignore[attr-defined]
+        cdef bytearray regs = self.io.data
         return regs[offset] | (regs[offset + 1] << 8)
 
-    def _write_io16(self, offset: int, value: int) -> None:
-        regs: bytearray = self.io.data  # type: ignore[attr-defined]
+    def _write_io16(self, unsigned int offset, unsigned int value):
+        cdef bytearray regs = self.io.data
         regs[offset] = value & 0xFF
         regs[offset + 1] = (value >> 8) & 0xFF
 
-    def _read_io32(self, offset: int) -> int:
-        regs: bytearray = self.io.data  # type: ignore[attr-defined]
+    def _read_io32(self, unsigned int offset):
+        cdef bytearray regs = self.io.data
         return (
             regs[offset]
             | (regs[offset + 1] << 8)
@@ -143,12 +171,13 @@ class PPU:
     # Tick — main entry point called by the emulator loop
     # ------------------------------------------------------------------
 
-    def tick(self, cycles: int) -> bool:
+    def tick(self, int cycles):
         """Advance the PPU by *cycles* CPU cycles.
 
         Returns ``True`` when a full frame has been completed (VBLANK start),
         signalling the emulator to push the framebuffer to the display.
         """
+        cdef unsigned int dispstat, vcount, lyc
         self.cycle_counter += cycles
 
         # --- H-blank transition ----------------------------------------
@@ -212,13 +241,13 @@ class PPU:
     # IRQ / DMA helpers
     # ------------------------------------------------------------------
 
-    def _request_irq(self, irq_bit: int) -> None:
+    def _request_irq(self, unsigned int irq_bit):
         """Set the corresponding bit in IF (0x04000202)."""
-        offset = 0x202  # IF offset relative to IO base
-        current = self._read_io16(offset)
+        cdef unsigned int offset = 0x202
+        cdef unsigned int current = self._read_io16(offset)
         self._write_io16(offset, current | irq_bit)
 
-    def _trigger_dma(self, timing: int) -> None:
+    def _trigger_dma(self, unsigned int timing):
         """Notify DMA controller of a timing event (hblank / vblank)."""
         if self.dma is not None and hasattr(self.dma, "check_and_run"):
             trigger_map = {1: "vblank", 2: "hblank"}
@@ -230,8 +259,12 @@ class PPU:
     # Rendering entry
     # ------------------------------------------------------------------
 
-    def render_scanline(self, line: int) -> None:
+    def render_scanline(self, int line):
         """Render a single visible scanline into the framebuffer."""
+        cdef unsigned int dispcnt, mode, forced_blank
+        cdef int row_offset, i
+        cdef bytearray fb
+
         dispcnt = self._read_io16(0x00)
         mode = dispcnt & 0x07
         forced_blank = (dispcnt >> 7) & 1
@@ -261,12 +294,13 @@ class PPU:
     # Bitmap mode renderers
     # ------------------------------------------------------------------
 
-    def _render_mode3(self, line: int, fb: bytearray, row_off: int) -> None:
+    def _render_mode3(self, int line, bytearray fb, int row_off):
         """Mode 3 — 240x160, 15-bit direct color."""
-        vram: bytearray = self.memory.vram  # type: ignore[attr-defined]
-        vram_row = line * SCREEN_WIDTH * 2
-        lut = _5TO8
-        idx = row_off
+        cdef bytearray vram = self.memory.vram
+        cdef unsigned int vram_row = line * SCREEN_WIDTH * 2
+        cdef list lut = _5TO8
+        cdef int idx = row_off
+        cdef unsigned int x, addr, color
         for x in range(SCREEN_WIDTH):
             addr = vram_row + x * 2
             color = vram[addr] | (vram[addr + 1] << 8)
@@ -275,17 +309,16 @@ class PPU:
             fb[idx + 2] = lut[(color >> 10) & 0x1F]
             idx += 3
 
-    def _render_mode4(
-        self, line: int, fb: bytearray, row_off: int, dispcnt: int
-    ) -> None:
+    def _render_mode4(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
         """Mode 4 — 240x160, 8-bit indexed, double-buffered."""
-        vram: bytearray = self.memory.vram  # type: ignore[attr-defined]
-        palette: bytearray = self.memory.palette  # type: ignore[attr-defined]
-        frame_base = 0xA000 if (dispcnt & 0x10) else 0
-        vram_row = frame_base + line * SCREEN_WIDTH
-        lut = _5TO8
-        idx = row_off
-        for x in range(SCREEN_WIDTH):
+        cdef bytearray vram = self.memory.vram
+        cdef bytearray palette = self.memory.palette
+        cdef unsigned int frame_base = 0xA000 if (dispcnt & 0x10) else 0
+        cdef unsigned int vram_row = frame_base + line * 240
+        cdef list lut = _5TO8
+        cdef int idx = row_off
+        cdef unsigned int x, pal_idx, pal_addr, color
+        for x in range(240):
             pal_idx = vram[vram_row + x]
             pal_addr = pal_idx * 2
             color = palette[pal_addr] | (palette[pal_addr + 1] << 8)
@@ -294,19 +327,21 @@ class PPU:
             fb[idx + 2] = lut[(color >> 10) & 0x1F]
             idx += 3
 
-    def _render_mode5(
-        self, line: int, fb: bytearray, row_off: int, dispcnt: int
-    ) -> None:
+    def _render_mode5(self, int line, bytearray fb, int row_off, unsigned int dispcnt):
         """Mode 5 — 160x128, 15-bit direct color, double-buffered."""
-        vram: bytearray = self.memory.vram  # type: ignore[attr-defined]
-        frame_base = 0xA000 if (dispcnt & 0x10) else 0
-        lut = _5TO8
-        idx = row_off
+        cdef bytearray vram = self.memory.vram
+        cdef unsigned int frame_base = 0xA000 if (dispcnt & 0x10) else 0
+        cdef list lut = _5TO8
+        cdef int idx = row_off
+        cdef unsigned int x, addr, color, bg_color, r, g, b, vram_row
+        cdef bytearray palette
         if line >= 128:
             # Outside mode-5 area — backdrop
-            palette: bytearray = self.memory.palette  # type: ignore[attr-defined]
+            palette = self.memory.palette
             bg_color = palette[0] | (palette[1] << 8)
-            r, g, b = lut[bg_color & 0x1F], lut[(bg_color >> 5) & 0x1F], lut[(bg_color >> 10) & 0x1F]
+            r = lut[bg_color & 0x1F]
+            g = lut[(bg_color >> 5) & 0x1F]
+            b = lut[(bg_color >> 10) & 0x1F]
             for x in range(SCREEN_WIDTH):
                 fb[idx] = r
                 fb[idx + 1] = g
@@ -334,48 +369,46 @@ class PPU:
 
     def _render_tile_mode(
         self,
-        line: int,
-        fb: bytearray,
-        row_off: int,
-        dispcnt: int,
-        mode: int,
-    ) -> None:
+        int line,
+        bytearray fb,
+        int row_off,
+        unsigned int dispcnt,
+        unsigned int mode,
+    ):
         """Render a tile-mode scanline with priority compositing."""
-        palette: bytearray = self.memory.palette  # type: ignore[attr-defined]
-        lut = _5TO8
+        cdef bytearray palette = self.memory.palette
+        cdef list lut = _5TO8
+        cdef unsigned int bd, bd_r, bd_g, bd_b
+        cdef unsigned int bg, cnt, prio_val
+        cdef int idx
+        cdef unsigned int x
 
         # Backdrop color (BG palette entry 0)
         bd = palette[0] | (palette[1] << 8)
-        bd_r, bd_g, bd_b = lut[bd & 0x1F], lut[(bd >> 5) & 0x1F], lut[(bd >> 10) & 0x1F]
-
-        # Composite buffer: each pixel stores (rgb_tuple, priority).
-        # We render highest-priority last (lowest number = highest priority)
-        # so we iterate from lowest priority to highest, overwriting.
+        bd_r = lut[bd & 0x1F]
+        bd_g = lut[(bd >> 5) & 0x1F]
+        bd_b = lut[(bd >> 10) & 0x1F]
 
         # Determine which BGs are enabled and their types
-        # mode 0: BG0-3 regular
-        # mode 1: BG0-1 regular, BG2 affine
-        # mode 2: BG2-3 affine
-        bg_enabled: list[int] = []
+        bg_enabled = []
         for bg in range(4):
             if dispcnt & (1 << (8 + bg)):
                 bg_enabled.append(bg)
 
         # Collect (priority, bg_num) and sort descending so that lower
         # priority number (= higher visual priority) paints last.
-        bg_prio: list[tuple[int, int]] = []
+        bg_prio = []
         for bg in bg_enabled:
             cnt = self._read_io16(0x08 + bg * 2)
-            prio = cnt & 0x03
-            bg_prio.append((prio, bg))
-        # Sort descending by priority, then descending by bg number (higher bg paints first)
+            prio_val = cnt & 0x03
+            bg_prio.append((prio_val, bg))
         bg_prio.sort(key=lambda t: (t[0], t[1]), reverse=True)
 
         # Initialize scanline with backdrop
-        scanline_r = [bd_r] * SCREEN_WIDTH
-        scanline_g = [bd_g] * SCREEN_WIDTH
-        scanline_b = [bd_b] * SCREEN_WIDTH
-        scanline_prio = [4] * SCREEN_WIDTH  # 4 = backdrop (lowest)
+        cdef list scanline_r = [bd_r] * SCREEN_WIDTH
+        cdef list scanline_g = [bd_g] * SCREEN_WIDTH
+        cdef list scanline_b = [bd_b] * SCREEN_WIDTH
+        cdef list scanline_prio = [4] * SCREEN_WIDTH
 
         # Render each BG (lowest priority first so higher priority overwrites)
         is_affine = {2: False, 3: False}
@@ -384,17 +417,16 @@ class PPU:
         elif mode == 2:
             is_affine = {2: True, 3: True}
 
-        for prio, bg in bg_prio:
+        for prio_val, bg in bg_prio:
             if bg in is_affine and is_affine.get(bg, False):
                 self._render_affine_bg_line(
-                    bg, line, prio, palette, lut, scanline_r, scanline_g, scanline_b, scanline_prio
+                    bg, line, prio_val, palette, lut, scanline_r, scanline_g, scanline_b, scanline_prio
                 )
             else:
-                # Regular bg — modes 0,1 for BG0/1; mode 0 for BG2/3
                 if mode == 2 and bg < 2:
-                    continue  # mode 2 has no regular BGs 0/1
+                    continue
                 self._render_regular_bg_line(
-                    bg, line, prio, palette, lut, scanline_r, scanline_g, scanline_b, scanline_prio
+                    bg, line, prio_val, palette, lut, scanline_r, scanline_g, scanline_b, scanline_prio
                 )
 
         # Sprites
@@ -415,31 +447,38 @@ class PPU:
 
     def _render_regular_bg_line(
         self,
-        bg: int,
-        line: int,
-        prio: int,
-        palette: bytearray,
-        lut: list[int],
-        sr: list[int],
-        sg: list[int],
-        sb: list[int],
-        sp: list[int],
-    ) -> None:
-        vram: bytearray = self.memory.vram  # type: ignore[attr-defined]
+        unsigned int bg,
+        int line,
+        unsigned int prio,
+        bytearray palette,
+        list lut,
+        list sr,
+        list sg,
+        list sb,
+        list sp,
+    ):
+        cdef bytearray vram = self.memory.vram
+        cdef unsigned int cnt, tile_base, map_base, palette_mode, screen_size
+        cdef unsigned int scr_w, scr_h, hofs, vofs
+        cdef unsigned int y, sbb_y, tile_row, fine_y
+        cdef unsigned int x, sx, sbb_x, tile_col, fine_x, sbb
+        cdef unsigned int map_addr, entry, tile_num, h_flip, v_flip, pal_num
+        cdef unsigned int px, py, color_idx, pal_addr, c
+
         cnt = self._read_io16(0x08 + bg * 2)
 
         tile_base = ((cnt >> 2) & 0x03) * 0x4000
         map_base = ((cnt >> 8) & 0x1F) * 0x800
-        palette_mode = (cnt >> 7) & 1  # 0 = 4bpp, 1 = 8bpp
+        palette_mode = (cnt >> 7) & 1
         screen_size = (cnt >> 14) & 0x03
-        scr_w, scr_h = _REG_BG_SIZES[screen_size]
+        scr_w = _REG_BG_SIZES[screen_size][0]
+        scr_h = _REG_BG_SIZES[screen_size][1]
 
         hofs = self._read_io16(0x10 + bg * 4) & 0x1FF
         vofs = self._read_io16(0x12 + bg * 4) & 0x1FF
 
         y = (line + vofs) % scr_h
 
-        # Which 256-pixel-wide screen block row?
         sbb_y = y // 256
         tile_row = (y % 256) // 8
         fine_y = y & 7
@@ -457,7 +496,7 @@ class PPU:
                 sbb = sbb_x
             elif screen_size == 2:
                 sbb = sbb_y
-            else:  # 3
+            else:
                 sbb = sbb_x + sbb_y * 2
 
             map_addr = map_base + sbb * 0x800 + tile_row * 64 + tile_col * 2
@@ -471,7 +510,7 @@ class PPU:
             px = (7 - fine_x) if h_flip else fine_x
             py = (7 - fine_y) if v_flip else fine_y
 
-            color_idx = self._read_tile_pixel(
+            color_idx = _read_tile_pixel_c(
                 vram, tile_base, tile_num, px, py, palette_mode, pal_num
             )
 
@@ -494,17 +533,26 @@ class PPU:
 
     def _render_affine_bg_line(
         self,
-        bg: int,
-        line: int,
-        prio: int,
-        palette: bytearray,
-        lut: list[int],
-        sr: list[int],
-        sg: list[int],
-        sb: list[int],
-        sp: list[int],
-    ) -> None:
-        vram: bytearray = self.memory.vram  # type: ignore[attr-defined]
+        unsigned int bg,
+        int line,
+        unsigned int prio,
+        bytearray palette,
+        list lut,
+        list sr,
+        list sg,
+        list sb,
+        list sp,
+    ):
+        cdef bytearray vram = self.memory.vram
+        cdef unsigned int cnt, tile_base, map_base, screen_size, scr_px
+        cdef unsigned int tiles_per_row, overflow_wrap, aff_offset
+        cdef int pa, pb, pc, pd, ref_x, ref_y, start_x, start_y
+        cdef int tex_x, tex_y
+        cdef unsigned int x, tile_col, tile_row, fine_x, fine_y
+        cdef unsigned int map_addr, tile_num, pixel_addr, color_idx
+        cdef unsigned int pal_addr, c
+        cdef unsigned int vram_len = <unsigned int>len(vram)
+
         cnt = self._read_io16(0x08 + bg * 2)
 
         tile_base = ((cnt >> 2) & 0x03) * 0x4000
@@ -512,22 +560,17 @@ class PPU:
         screen_size = (cnt >> 14) & 0x03
         scr_px = _AFF_BG_SIZES[screen_size]
         tiles_per_row = scr_px // 8
-        overflow_wrap = (cnt >> 13) & 1  # wrapping flag
+        overflow_wrap = (cnt >> 13) & 1
 
-        # Affine parameters (fixed-point 8.8 for PA-PD, 19.8 for X/Y)
+        # Affine parameters
         aff_offset = 0x20 if bg == 2 else 0x30
-        pa = self._to_signed16(self._read_io16(aff_offset))
-        pb = self._to_signed16(self._read_io16(aff_offset + 0x02))
-        pc = self._to_signed16(self._read_io16(aff_offset + 0x04))
-        pd = self._to_signed16(self._read_io16(aff_offset + 0x06))
-        ref_x = self._to_signed28(self._read_io32(aff_offset + 0x08))
-        ref_y = self._to_signed28(self._read_io32(aff_offset + 0x0C))
+        pa = _to_signed16(self._read_io16(aff_offset))
+        pb = _to_signed16(self._read_io16(aff_offset + 0x02))
+        pc = _to_signed16(self._read_io16(aff_offset + 0x04))
+        pd = _to_signed16(self._read_io16(aff_offset + 0x06))
+        ref_x = _to_signed28(self._read_io32(aff_offset + 0x08))
+        ref_y = _to_signed28(self._read_io32(aff_offset + 0x0C))
 
-        # The reference point advances each line:
-        # texture_x = ref_x + pa * screen_x + pb * line  (in 8.8 fixed point)
-        # texture_y = ref_y + pc * screen_x + pd * line
-        # But the GBA actually uses internal latched values. For a basic impl
-        # we compute the starting point for this line:
         start_x = ref_x + pb * line
         start_y = ref_y + pd * line
 
@@ -536,26 +579,26 @@ class PPU:
             tex_y = (start_y + pc * x) >> 8
 
             if overflow_wrap:
-                tex_x %= scr_px
-                tex_y %= scr_px
+                tex_x = tex_x % <int>scr_px
+                tex_y = tex_y % <int>scr_px
             else:
-                if tex_x < 0 or tex_x >= scr_px or tex_y < 0 or tex_y >= scr_px:
-                    continue  # out of bounds, transparent
+                if tex_x < 0 or tex_x >= <int>scr_px or tex_y < 0 or tex_y >= <int>scr_px:
+                    continue
 
-            tile_col = tex_x // 8
-            tile_row = tex_y // 8
-            fine_x = tex_x & 7
-            fine_y = tex_y & 7
+            tile_col = <unsigned int>tex_x // 8
+            tile_row = <unsigned int>tex_y // 8
+            fine_x = <unsigned int>tex_x & 7
+            fine_y = <unsigned int>tex_y & 7
 
             # Affine maps are 8-bit entries (tile number only)
             map_addr = map_base + tile_row * tiles_per_row + tile_col
-            if map_addr >= len(vram):
+            if map_addr >= vram_len:
                 continue
             tile_num = vram[map_addr]
 
             # Affine BGs are always 8bpp
             pixel_addr = tile_base + tile_num * 64 + fine_y * 8 + fine_x
-            if pixel_addr >= len(vram):
+            if pixel_addr >= vram_len:
                 continue
             color_idx = vram[pixel_addr]
 
@@ -575,98 +618,103 @@ class PPU:
 
     def _render_sprites_line(
         self,
-        line: int,
-        palette: bytearray,
-        lut: list[int],
-        sr: list[int],
-        sg: list[int],
-        sb: list[int],
-        sp: list[int],
-    ) -> None:
-        """Render all visible sprites for the given scanline.
+        int line,
+        bytearray palette,
+        list lut,
+        list sr,
+        list sg,
+        list sb,
+        list sp,
+    ):
+        """Render all visible sprites for the given scanline."""
+        cdef bytearray oam = self.memory.oam
+        cdef bytearray vram = self.memory.vram
+        cdef unsigned int dispcnt = self._read_io16(0x00)
+        cdef unsigned int obj_mapping_1d = (dispcnt >> 6) & 1
 
-        Sprites with lower OAM index have higher priority when two sprites
-        overlap at the same priority level.  We iterate sprites in reverse
-        OAM order so that lower-index sprites overwrite higher-index ones.
-        """
-        oam: bytearray = self.memory.oam  # type: ignore[attr-defined]
-        vram: bytearray = self.memory.vram  # type: ignore[attr-defined]
-        dispcnt = self._read_io16(0x00)
-        obj_mapping_1d = (dispcnt >> 6) & 1
+        cdef int obj
+        cdef unsigned int base, attr0, attr1, attr2
+        cdef unsigned int obj_mode, shape, size_bits, obj_w, obj_h
+        cdef unsigned int bound_w, bound_h
+        cdef int obj_x, obj_y, local_y
+        cdef unsigned int sprite_prio, palette_mode, pal_num, tile_num
+        cdef unsigned int h_flip, v_flip, is_affine_flag, double_size
+        cdef unsigned int rot_param
+        cdef int pa, pb, pc_val, pd
+        cdef int half_w, half_h, iy, ix
+        cdef int screen_x, px
+        cdef int tex_x, tex_y, sprite_x, sprite_y
+        cdef int cidx
 
         for obj in range(127, -1, -1):
-            base = obj * 8
+            base = <unsigned int>obj * 8
             attr0 = oam[base] | (oam[base + 1] << 8)
             attr1 = oam[base + 2] | (oam[base + 3] << 8)
             attr2 = oam[base + 4] | (oam[base + 5] << 8)
 
-            # Check for disabled sprite (obj_mode == 2 means disabled)
             obj_mode = (attr0 >> 10) & 0x03
             if obj_mode == 2:
                 continue
 
-            is_affine = (attr0 >> 8) & 1
-            double_size = (attr0 >> 9) & 1 if is_affine else 0
+            is_affine_flag = (attr0 >> 8) & 1
+            double_size = ((attr0 >> 9) & 1) if is_affine_flag else 0
 
             shape = (attr0 >> 14) & 0x03
-            size = (attr1 >> 14) & 0x03
-            dims = _SPRITE_SIZES.get((shape, size))
+            size_bits = (attr1 >> 14) & 0x03
+            dims = _SPRITE_SIZES.get((shape, size_bits))
             if dims is None:
                 continue
-            obj_w, obj_h = dims
+            obj_w = dims[0]
+            obj_h = dims[1]
 
-            # Bounding box (double-size doubles the rendered area)
             bound_w = obj_w * 2 if double_size else obj_w
             bound_h = obj_h * 2 if double_size else obj_h
 
-            # Y coordinate (wraps at 256)
             obj_y = attr0 & 0xFF
-            if obj_y >= 160 and obj_y + bound_h > 256:
-                obj_y -= 256  # wrap around
+            if obj_y >= 160 and obj_y + <int>bound_h > 256:
+                obj_y -= 256
 
-            # Check if this sprite intersects the current line
-            if line < obj_y or line >= obj_y + bound_h:
+            if line < obj_y or line >= obj_y + <int>bound_h:
                 continue
 
             obj_x = attr1 & 0x1FF
-            if obj_x >= 240 and obj_x + bound_w > 512:
+            if obj_x >= 240 and obj_x + <int>bound_w > 512:
                 obj_x -= 512
 
             sprite_prio = (attr2 >> 10) & 0x03
-            palette_mode = (attr0 >> 13) & 1  # 0 = 4bpp, 1 = 8bpp
+            palette_mode = (attr0 >> 13) & 1
             pal_num = (attr2 >> 12) & 0x0F
             tile_num = attr2 & 0x3FF
 
             h_flip = 0
             v_flip = 0
-            if not is_affine:
+            if not is_affine_flag:
                 h_flip = (attr1 >> 12) & 1
                 v_flip = (attr1 >> 13) & 1
 
             local_y = line - obj_y
 
-            if is_affine:
-                # Affine sprite — read rotation parameters
+            if is_affine_flag:
                 rot_param = (attr1 >> 9) & 0x1F
-                pa = self._oam_affine_param(oam, rot_param, 0)
-                pb = self._oam_affine_param(oam, rot_param, 1)
-                pc = self._oam_affine_param(oam, rot_param, 2)
-                pd = self._oam_affine_param(oam, rot_param, 3)
+                pa = _oam_affine_param_c(oam, rot_param, 0)
+                pb = _oam_affine_param_c(oam, rot_param, 1)
+                pc_val = _oam_affine_param_c(oam, rot_param, 2)
+                pd = _oam_affine_param_c(oam, rot_param, 3)
 
-                half_w = bound_w // 2
-                half_h = bound_h // 2
+                half_w = <int>bound_w // 2
+                half_h = <int>bound_h // 2
                 iy = local_y - half_h
 
-                for screen_x in range(bound_w):
+                for screen_x in range(<int>bound_w):
                     px = obj_x + screen_x
-                    if px < 0 or px >= SCREEN_WIDTH:
+                    if px < 0 or px >= <int>SCREEN_WIDTH:
                         continue
 
                     ix = screen_x - half_w
-                    tex_x = ((pa * ix + pb * iy) >> 8) + (obj_w // 2)
-                    tex_y = ((pc * ix + pd * iy) >> 8) + (obj_h // 2)
+                    tex_x = ((pa * ix + pb * iy) >> 8) + (<int>obj_w // 2)
+                    tex_y = ((pc_val * ix + pd * iy) >> 8) + (<int>obj_h // 2)
 
-                    if tex_x < 0 or tex_x >= obj_w or tex_y < 0 or tex_y >= obj_h:
+                    if tex_x < 0 or tex_x >= <int>obj_w or tex_y < 0 or tex_y >= <int>obj_h:
                         continue
 
                     cidx = self._sprite_tile_pixel(
@@ -680,19 +728,18 @@ class PPU:
                         palette, lut, sr, sg, sb, sp,
                     )
             else:
-                # Non-affine sprite
                 sprite_y = local_y
                 if v_flip:
-                    sprite_y = obj_h - 1 - sprite_y
+                    sprite_y = <int>obj_h - 1 - sprite_y
 
-                for screen_x in range(obj_w):
+                for screen_x in range(<int>obj_w):
                     px = obj_x + screen_x
-                    if px < 0 or px >= SCREEN_WIDTH:
+                    if px < 0 or px >= <int>SCREEN_WIDTH:
                         continue
 
                     sprite_x = screen_x
                     if h_flip:
-                        sprite_x = obj_w - 1 - sprite_x
+                        sprite_x = <int>obj_w - 1 - sprite_x
 
                     cidx = self._sprite_tile_pixel(
                         vram, tile_num, sprite_x, sprite_y, obj_w, palette_mode, obj_mapping_1d
@@ -707,21 +754,22 @@ class PPU:
 
     def _write_sprite_pixel(
         self,
-        x: int,
-        prio: int,
-        cidx: int,
-        palette_mode: int,
-        pal_num: int,
-        palette: bytearray,
-        lut: list[int],
-        sr: list[int],
-        sg: list[int],
-        sb: list[int],
-        sp: list[int],
-    ) -> None:
+        int x,
+        unsigned int prio,
+        unsigned int cidx,
+        unsigned int palette_mode,
+        unsigned int pal_num,
+        bytearray palette,
+        list lut,
+        list sr,
+        list sg,
+        list sb,
+        list sp,
+    ):
         """Composite a sprite pixel if it has higher (lower-numbered) priority."""
-        if prio > sp[x]:
-            return  # BG has higher priority
+        cdef unsigned int pal_addr, c
+        if prio > <unsigned int>sp[x]:
+            return
 
         if palette_mode == 0:
             pal_addr = 0x200 + (pal_num * 16 + cidx) * 2
@@ -736,19 +784,23 @@ class PPU:
 
     def _sprite_tile_pixel(
         self,
-        vram: bytearray,
-        base_tile: int,
-        sprite_x: int,
-        sprite_y: int,
-        sprite_w: int,
-        palette_mode: int,
-        mapping_1d: int,
-    ) -> int:
+        bytearray vram,
+        unsigned int base_tile,
+        int sprite_x,
+        int sprite_y,
+        unsigned int sprite_w,
+        unsigned int palette_mode,
+        unsigned int mapping_1d,
+    ):
         """Return palette index for a pixel within a sprite."""
-        tile_col = sprite_x // 8
-        tile_row = sprite_y // 8
-        fine_x = sprite_x & 7
-        fine_y = sprite_y & 7
+        cdef unsigned int tile_col, tile_row, fine_x, fine_y
+        cdef unsigned int tile_num, tile_addr, byte_addr, byte_val
+        cdef unsigned int vram_len = <unsigned int>len(vram)
+
+        tile_col = <unsigned int>sprite_x // 8
+        tile_row = <unsigned int>sprite_y // 8
+        fine_x = <unsigned int>sprite_x & 7
+        fine_y = <unsigned int>sprite_y & 7
 
         if palette_mode == 0:  # 4bpp
             if mapping_1d:
@@ -756,10 +808,9 @@ class PPU:
             else:
                 tile_num = base_tile + tile_row * 32 + tile_col
 
-            # Sprite tiles start at 0x10000 in VRAM for tile modes
             tile_addr = 0x10000 + tile_num * 32
             byte_addr = tile_addr + fine_y * 4 + fine_x // 2
-            if byte_addr >= len(vram):
+            if byte_addr >= vram_len:
                 return 0
             byte_val = vram[byte_addr]
             return (byte_val >> 4) & 0x0F if (fine_x & 1) else byte_val & 0x0F
@@ -771,82 +822,42 @@ class PPU:
 
             tile_addr = 0x10000 + tile_num * 32
             byte_addr = tile_addr + fine_y * 8 + fine_x
-            if byte_addr >= len(vram):
+            if byte_addr >= vram_len:
                 return 0
             return vram[byte_addr]
 
-    @staticmethod
-    def _oam_affine_param(oam: bytearray, group: int, index: int) -> int:
-        """Read a 16-bit signed affine parameter from OAM rotation data."""
-        # Affine params are at OAM offsets 0x06, 0x0E, 0x16, 0x1E within
-        # each 32-byte group (4 OAM entries).
-        addr = group * 32 + 6 + index * 8
-        val = oam[addr] | (oam[addr + 1] << 8)
-        return val - 0x10000 if val >= 0x8000 else val
-
     # ------------------------------------------------------------------
-    # Tile data reading helpers
+    # Tile data reading helpers (public API)
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _read_tile_pixel(
-        vram: bytearray,
-        tile_base: int,
-        tile_num: int,
-        x: int,
-        y: int,
-        palette_mode: int,
-        palette_num: int,
-    ) -> int:
-        """Read a single pixel's palette index from tile data in VRAM.
-
-        Args:
-            vram: direct reference to VRAM bytearray
-            tile_base: character base address in VRAM
-            tile_num: 10-bit tile number
-            x: pixel X within the 8x8 tile (0-7)
-            y: pixel Y within the 8x8 tile (0-7)
-            palette_mode: 0 = 4bpp, 1 = 8bpp
-            palette_num: 4-bit palette number (only used for 4bpp)
-
-        Returns:
-            Palette index (0 = transparent)
-        """
-        if palette_mode == 0:
-            # 4bpp: 32 bytes per tile
-            addr = tile_base + tile_num * 32 + y * 4 + x // 2
-            if addr >= len(vram):
-                return 0
-            byte = vram[addr]
-            return (byte >> 4) & 0x0F if (x & 1) else byte & 0x0F
-        else:
-            # 8bpp: 64 bytes per tile
-            addr = tile_base + tile_num * 64 + y * 8 + x
-            if addr >= len(vram):
-                return 0
-            return vram[addr]
 
     def read_tile_pixel(
-        self, tile_base: int, tile_num: int, x: int, y: int,
-        palette_mode: int, palette_num: int,
-    ) -> int:
+        self, int tile_base, int tile_num, int x, int y,
+        int palette_mode, int palette_num,
+    ):
         """Public API — read a tile pixel through the memory bus."""
-        return self._read_tile_pixel(
-            self.memory.vram, tile_base, tile_num, x, y, palette_mode, palette_num  # type: ignore[attr-defined]
+        return _read_tile_pixel_c(
+            self.memory.vram, tile_base, tile_num, x, y, palette_mode, palette_num
         )
 
-    def get_bg_pixel(self, bg_num: int, screen_x: int, screen_y: int) -> int | None:
+    def get_bg_pixel(self, int bg_num, int screen_x, int screen_y):
         """Return the palette colour index for a BG at the given screen coords.
 
         Returns ``None`` if the pixel is transparent (index 0).
         """
-        vram: bytearray = self.memory.vram  # type: ignore[attr-defined]
+        cdef bytearray vram = self.memory.vram
+        cdef unsigned int cnt, tile_base, map_base, palette_mode, screen_size
+        cdef unsigned int scr_w, scr_h, hofs, vofs
+        cdef unsigned int sx, sy, sbb_x, sbb_y, tile_col, tile_row
+        cdef unsigned int fine_x, fine_y, sbb, map_addr, entry
+        cdef unsigned int tile_num, h_flip, v_flip, pal_num, px, py, idx
+
         cnt = self._read_io16(0x08 + bg_num * 2)
         tile_base = ((cnt >> 2) & 0x03) * 0x4000
         map_base = ((cnt >> 8) & 0x1F) * 0x800
         palette_mode = (cnt >> 7) & 1
         screen_size = (cnt >> 14) & 0x03
-        scr_w, scr_h = _REG_BG_SIZES[screen_size]
+        scr_w = _REG_BG_SIZES[screen_size][0]
+        scr_h = _REG_BG_SIZES[screen_size][1]
 
         hofs = self._read_io16(0x10 + bg_num * 4) & 0x1FF
         vofs = self._read_io16(0x12 + bg_num * 4) & 0x1FF
@@ -881,20 +892,5 @@ class PPU:
         px = (7 - fine_x) if h_flip else fine_x
         py = (7 - fine_y) if v_flip else fine_y
 
-        idx = self._read_tile_pixel(vram, tile_base, tile_num, px, py, palette_mode, pal_num)
+        idx = _read_tile_pixel_c(vram, tile_base, tile_num, px, py, palette_mode, pal_num)
         return None if idx == 0 else idx
-
-    # ------------------------------------------------------------------
-    # Signed integer helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _to_signed16(v: int) -> int:
-        return v - 0x10000 if v >= 0x8000 else v
-
-    @staticmethod
-    def _to_signed28(v: int) -> int:
-        """GBA affine reference points are 28-bit signed (27.8 fixed)."""
-        if v & 0x08000000:
-            return v - 0x10000000
-        return v & 0x0FFFFFFF

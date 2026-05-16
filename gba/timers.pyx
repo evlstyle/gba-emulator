@@ -1,13 +1,9 @@
+# cython: boundscheck=False, wraparound=False, cdivision=True
 """GBA timer system — 4 cascadable 16-bit timers."""
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
+cimport cython
 
 from .constants import IRQ_TIMER0, TIMER_PRESCALERS
-
-if TYPE_CHECKING:
-    from .io_registers import IoRegisters
 
 _IRQ_FLAGS = [
     IRQ_TIMER0,
@@ -20,38 +16,43 @@ _IRQ_FLAGS = [
 class _Timer:
     __slots__ = ('counter', 'reload', 'control', 'prescaler_counter')
 
-    def __init__(self) -> None:
-        self.counter: int = 0
-        self.reload: int = 0
-        self.control: int = 0
-        self.prescaler_counter: int = 0
+    def __init__(self):
+        self.counter = 0
+        self.reload = 0
+        self.control = 0
+        self.prescaler_counter = 0
 
 
 class Timers:
     """Manages the four GBA hardware timers."""
 
-    def __init__(self) -> None:
+    def __init__(self):
         self.timers = [_Timer() for _ in range(4)]
-        self.io: IoRegisters | None = None
+        self.io = None
 
     # -- Query helpers ---------------------------------------------------------
 
-    def enabled(self, timer_id: int) -> bool:
-        return bool(self.timers[timer_id].control & (1 << 7))
+    def _enabled(self, int timer_id):
+        return (self.timers[timer_id].control & (1 << 7)) != 0
 
-    def _cascade(self, timer_id: int) -> bool:
-        return bool(self.timers[timer_id].control & (1 << 2))
+    def enabled(self, int timer_id):
+        return self._enabled(timer_id)
 
-    def _irq_enabled(self, timer_id: int) -> bool:
-        return bool(self.timers[timer_id].control & (1 << 6))
+    def _cascade(self, int timer_id):
+        return (self.timers[timer_id].control & (1 << 2)) != 0
 
-    def _prescaler(self, timer_id: int) -> int:
+    def _irq_enabled(self, int timer_id):
+        return (self.timers[timer_id].control & (1 << 6)) != 0
+
+    def _prescaler(self, int timer_id):
         return TIMER_PRESCALERS[self.timers[timer_id].control & 3]
 
     # -- Control writes --------------------------------------------------------
 
-    def write_control(self, timer_id: int, value: int, old_value: int) -> None:
+    def write_control(self, int timer_id, unsigned int value, unsigned int old_value):
         """Called when TMxCNT_H is written."""
+        cdef unsigned int old_enable, new_enable
+
         tm = self.timers[timer_id]
         old_enable = (old_value >> 7) & 1
         new_enable = (value >> 7) & 1
@@ -62,22 +63,27 @@ class Timers:
             tm.counter = tm.reload
             tm.prescaler_counter = 0
 
-    def write_reload(self, timer_id: int, value: int) -> None:
+    def write_reload(self, int timer_id, unsigned int value):
         """Called when TMxCNT_L is written (sets reload value, not counter)."""
         self.timers[timer_id].reload = value & 0xFFFF
 
     # -- Tick ------------------------------------------------------------------
 
-    def tick(self, cycles: int) -> None:
+    def tick(self, int cycles):
         """Advance all non-cascade timers by *cycles* CPU cycles."""
+        cdef int tid
+
         for tid in range(4):
-            if not self.enabled(tid):
+            if not self._enabled(tid):
                 continue
             if self._cascade(tid):
                 continue  # cascade timers only tick on previous overflow
             self._tick_timer(tid, cycles)
 
-    def _tick_timer(self, timer_id: int, cycles: int) -> None:
+    def _tick_timer(self, int timer_id, int cycles):
+        cdef unsigned int prescaler, ticks, new_val
+        cdef int overflows
+
         tm = self.timers[timer_id]
         prescaler = self._prescaler(timer_id)
 
@@ -95,8 +101,11 @@ class Timers:
             if timer_id < 3 and overflows > 0:
                 self._cascade_tick(timer_id + 1, overflows)
 
-    def _handle_overflow(self, timer_id: int, raw_value: int) -> int:
+    def _handle_overflow(self, int timer_id, unsigned int raw_value):
         """Process overflows, returns the number of overflow events."""
+        cdef unsigned int reload, range_size, excess
+        cdef int overflows
+
         tm = self.timers[timer_id]
         reload = tm.reload
         range_size = 0x10000 - reload
@@ -112,11 +121,14 @@ class Timers:
 
         return overflows
 
-    def _cascade_tick(self, timer_id: int, ticks: int) -> None:
+    def _cascade_tick(self, int timer_id, int ticks):
         """Increment a cascade timer by *ticks* (from previous timer overflow)."""
+        cdef unsigned int new_val
+        cdef int overflows
+
         if timer_id > 3:
             return
-        if not self.enabled(timer_id) or not self._cascade(timer_id):
+        if not self._enabled(timer_id) or not self._cascade(timer_id):
             return
 
         tm = self.timers[timer_id]

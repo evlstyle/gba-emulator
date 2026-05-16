@@ -10,3 +10,7 @@ dist/
 *.BIN
 *.bin
 .DS_Store
+build/
+*.so
+*.c
+!gba/__init__.py

@@ -1,19 +1,16 @@
+# cython: boundscheck=False, wraparound=False, cdivision=True
 """High-Level Emulation of GBA BIOS SWI calls.
 
 Instead of requiring a real BIOS dump, this module implements the most common
-BIOS functions in Python. The CPU's SWI handler calls into here.
+BIOS functions in Cython. The CPU's SWI handler calls into here.
 
 Reference: https://problemkaputt.de/gbatek.htm#biosfunctions
 """
 
-from __future__ import annotations
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from gba.cpu import CPU
+cimport cython
 
 
-def handle_swi(cpu: CPU, comment: int) -> None:
+def handle_swi(object cpu, int comment):
     """Dispatch a BIOS SWI call based on the comment field.
 
     *comment* is the SWI number (bits 0-7 of the Thumb SWI instruction,
@@ -34,6 +31,8 @@ def handle_swi(cpu: CPU, comment: int) -> None:
     #  2. Restore CPSR from SPSR (switches back to caller's mode + banks)
     #  3. Set PC to the saved return address
     from gba.constants import MODE_SVC
+    cdef unsigned int return_addr, saved_cpsr, target_mode
+
     return_addr = cpu.registers[14]  # LR_svc
     saved_cpsr = cpu.spsr.get(MODE_SVC, cpu.cpsr)
     target_mode = saved_cpsr & 0x1F
@@ -45,9 +44,11 @@ def handle_swi(cpu: CPU, comment: int) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x00 — SoftReset
 # ---------------------------------------------------------------------------
-def _swi_soft_reset(cpu: CPU) -> None:
+cdef void _swi_soft_reset(object cpu):
     """Reset the CPU and jump to ROM start."""
     from gba.constants import ROM_START, MODE_SYS, CPSR_I_BIT
+    cdef int i
+
     for i in range(13):
         cpu.registers[i] = 0
     cpu.registers[13] = 0x03007F00  # SP
@@ -59,8 +60,11 @@ def _swi_soft_reset(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x01 — RegisterRamReset
 # ---------------------------------------------------------------------------
-def _swi_register_ram_reset(cpu: CPU) -> None:
+cdef void _swi_register_ram_reset(object cpu):
     """Clear I/O registers and RAM based on flags in r0."""
+    cdef unsigned int flags
+    cdef int i
+
     flags = cpu.registers[0]
     mem = cpu.memory
 
@@ -90,7 +94,7 @@ def _swi_register_ram_reset(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x02 — Halt
 # ---------------------------------------------------------------------------
-def _swi_halt(cpu: CPU) -> None:
+cdef void _swi_halt(object cpu):
     """Halt CPU until next interrupt."""
     cpu.halted = True
 
@@ -98,8 +102,10 @@ def _swi_halt(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x04 — IntrWait
 # ---------------------------------------------------------------------------
-def _swi_intr_wait(cpu: CPU) -> None:
+cdef void _swi_intr_wait(object cpu):
     """Wait for specific interrupt(s). r0=discard old flags, r1=interrupt mask."""
+    cdef unsigned int mask, ie
+
     mask = cpu.registers[1]
     # Enable requested interrupts
     io = cpu.io if hasattr(cpu, 'io') and cpu.io else None
@@ -113,9 +119,11 @@ def _swi_intr_wait(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x05 — VBlankIntrWait
 # ---------------------------------------------------------------------------
-def _swi_vblank_intr_wait(cpu: CPU) -> None:
+cdef void _swi_vblank_intr_wait(object cpu):
     """Wait for VBlank interrupt."""
     from gba.constants import IRQ_VBLANK
+    cdef unsigned int ie
+
     io = cpu.io if hasattr(cpu, 'io') and cpu.io else None
     if io is not None:
         ie = io.read16(0x200)
@@ -127,9 +135,11 @@ def _swi_vblank_intr_wait(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x06 — Div
 # ---------------------------------------------------------------------------
-def _swi_div(cpu: CPU) -> None:
+cdef void _swi_div(object cpu):
     """Signed division: r0 = r0 / r1, r1 = r0 % r1, r3 = abs(r0/r1)."""
     import ctypes
+    cdef int num, den, quot, rem
+
     num = ctypes.c_int32(cpu.registers[0]).value
     den = ctypes.c_int32(cpu.registers[1]).value
     if den == 0:
@@ -144,7 +154,7 @@ def _swi_div(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x07 — DivArm (same as Div but r0/r1 swapped)
 # ---------------------------------------------------------------------------
-def _swi_div_arm(cpu: CPU) -> None:
+cdef void _swi_div_arm(object cpu):
     """Same as Div but numerator in r1, denominator in r0."""
     cpu.registers[0], cpu.registers[1] = cpu.registers[1], cpu.registers[0]
     _swi_div(cpu)
@@ -153,7 +163,7 @@ def _swi_div_arm(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x08 — Sqrt
 # ---------------------------------------------------------------------------
-def _swi_sqrt(cpu: CPU) -> None:
+cdef void _swi_sqrt(object cpu):
     """r0 = sqrt(r0)."""
     import math
     cpu.registers[0] = int(math.isqrt(cpu.registers[0])) & 0xFFFFFFFF
@@ -162,10 +172,13 @@ def _swi_sqrt(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x09 — ArcTan
 # ---------------------------------------------------------------------------
-def _swi_arctan(cpu: CPU) -> None:
+cdef void _swi_arctan(object cpu):
     """r0 = arctan(r0). Input/output in fixed point."""
     import math
     import ctypes
+    cdef int val, result
+    cdef double angle
+
     val = ctypes.c_int16(cpu.registers[0] & 0xFFFF).value
     angle = math.atan(val / 16384.0)
     result = int(angle * (16384.0 / (math.pi / 2)))
@@ -175,10 +188,13 @@ def _swi_arctan(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x0A — ArcTan2
 # ---------------------------------------------------------------------------
-def _swi_arctan2(cpu: CPU) -> None:
+cdef void _swi_arctan2(object cpu):
     """r0 = arctan2(r0, r1). Used for angle calculation."""
     import math
     import ctypes
+    cdef int x, y, result
+    cdef double angle
+
     x = ctypes.c_int16(cpu.registers[0] & 0xFFFF).value
     y = ctypes.c_int16(cpu.registers[1] & 0xFFFF).value
     if x == 0 and y == 0:
@@ -193,7 +209,7 @@ def _swi_arctan2(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x0B — CpuSet
 # ---------------------------------------------------------------------------
-def _swi_cpu_set(cpu: CPU) -> None:
+cdef void _swi_cpu_set(object cpu):
     """Copy or fill memory.
 
     r0 = source, r1 = dest, r2 = length/mode.
@@ -201,12 +217,15 @@ def _swi_cpu_set(cpu: CPU) -> None:
     Bit 26 of r2: 0 = 16-bit, 1 = 32-bit.
     Bits 0-20: word count.
     """
+    cdef unsigned int src, dst, ctrl, count, val, i
+    cdef bint is_fill, is_32bit
+
     src = cpu.registers[0]
     dst = cpu.registers[1]
     ctrl = cpu.registers[2]
     count = ctrl & 0x1FFFFF
-    is_fill = bool(ctrl & (1 << 24))
-    is_32bit = bool(ctrl & (1 << 26))
+    is_fill = (ctrl & (1 << 24)) != 0
+    is_32bit = (ctrl & (1 << 26)) != 0
     mem = cpu.memory
 
     if is_32bit:
@@ -232,18 +251,21 @@ def _swi_cpu_set(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x0C — CpuFastSet
 # ---------------------------------------------------------------------------
-def _swi_cpu_fast_set(cpu: CPU) -> None:
+cdef void _swi_cpu_fast_set(object cpu):
     """Fast copy or fill memory (32-bit, 8-word aligned blocks).
 
     r0 = source, r1 = dest, r2 = length/mode.
     Bit 24 of r2: 0 = copy, 1 = fill.
     Bits 0-20: word count (should be multiple of 8).
     """
+    cdef unsigned int src, dst, ctrl, count, val, i
+    cdef bint is_fill
+
     src = cpu.registers[0]
     dst = cpu.registers[1]
     ctrl = cpu.registers[2]
     count = ctrl & 0x1FFFFF
-    is_fill = bool(ctrl & (1 << 24))
+    is_fill = (ctrl & (1 << 24)) != 0
     mem = cpu.memory
 
     # Round up to multiple of 8
@@ -262,7 +284,7 @@ def _swi_cpu_fast_set(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x0E — BgAffineSet
 # ---------------------------------------------------------------------------
-def _swi_bg_affine_set(cpu: CPU) -> None:
+cdef void _swi_bg_affine_set(object cpu):
     """Calculate BG affine parameters. Simplified stub."""
     pass
 
@@ -270,7 +292,7 @@ def _swi_bg_affine_set(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x0F — ObjAffineSet
 # ---------------------------------------------------------------------------
-def _swi_obj_affine_set(cpu: CPU) -> None:
+cdef void _swi_obj_affine_set(object cpu):
     """Calculate OBJ affine parameters.
 
     r0 = source (array of {s16 sx, s16 sy, u16 angle} entries)
@@ -280,6 +302,10 @@ def _swi_obj_affine_set(cpu: CPU) -> None:
     """
     import math
     import ctypes
+    cdef unsigned int src, dst, num, offset, i, sx_raw, sy_raw, angle_raw
+    cdef unsigned int pa, pb, pc, pd, base
+    cdef double sx, sy, angle_d, cos_a, sin_a
+
     mem = cpu.memory
     src = cpu.registers[0]
     dst = cpu.registers[1]
@@ -293,10 +319,10 @@ def _swi_obj_affine_set(cpu: CPU) -> None:
 
         sx = ctypes.c_int16(sx_raw).value / 256.0
         sy = ctypes.c_int16(sy_raw).value / 256.0
-        angle = angle_raw / 65536.0 * 2 * math.pi
+        angle_d = angle_raw / 65536.0 * 2 * math.pi
 
-        cos_a = math.cos(angle)
-        sin_a = math.sin(angle)
+        cos_a = math.cos(angle_d)
+        sin_a = math.sin(angle_d)
 
         pa = int(cos_a * sx * 256) & 0xFFFF
         pb = int(-sin_a * sx * 256) & 0xFFFF
@@ -313,7 +339,7 @@ def _swi_obj_affine_set(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x10 — BitUnPack
 # ---------------------------------------------------------------------------
-def _swi_bit_unpack(cpu: CPU) -> None:
+cdef void _swi_bit_unpack(object cpu):
     """Bit-level decompression. Stub — many ROMs don't use this."""
     pass
 
@@ -321,7 +347,7 @@ def _swi_bit_unpack(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x11 — LZ77UnCompWram (8-bit writes)
 # ---------------------------------------------------------------------------
-def _swi_lz77_uncomp_wram(cpu: CPU) -> None:
+cdef void _swi_lz77_uncomp_wram(object cpu):
     """LZ77 decompression to WRAM (8-bit writes)."""
     _lz77_decompress(cpu, use_16bit=False)
 
@@ -329,13 +355,18 @@ def _swi_lz77_uncomp_wram(cpu: CPU) -> None:
 # ---------------------------------------------------------------------------
 # SWI #0x12 — LZ77UnCompVram (16-bit writes)
 # ---------------------------------------------------------------------------
-def _swi_lz77_uncomp_vram(cpu: CPU) -> None:
+cdef void _swi_lz77_uncomp_vram(object cpu):
     """LZ77 decompression to VRAM (16-bit writes)."""
     _lz77_decompress(cpu, use_16bit=True)
 
 
-def _lz77_decompress(cpu: CPU, use_16bit: bool) -> None:
+cdef void _lz77_decompress(object cpu, bint use_16bit):
     """Shared LZ77 decompression logic."""
+    cdef unsigned int src, dst, header, decompressed_size
+    cdef unsigned int flags, b1, b2, length, offset_val, val
+    cdef int bit
+    cdef unsigned char byte_val
+
     mem = cpu.memory
     src = cpu.registers[0]
     dst = cpu.registers[1]
@@ -357,13 +388,13 @@ def _lz77_decompress(cpu: CPU, use_16bit: bool) -> None:
                 b2 = mem.read8(src + 1)
                 src += 2
                 length = ((b1 >> 4) & 0xF) + 3
-                offset = ((b1 & 0xF) << 8) | b2
-                offset += 1
+                offset_val = ((b1 & 0xF) << 8) | b2
+                offset_val += 1
                 for _ in range(length):
                     if len(buf) >= decompressed_size:
                         break
-                    byte = buf[-offset] if offset <= len(buf) else 0
-                    buf.append(byte)
+                    byte_val = buf[-offset_val] if offset_val <= len(buf) else 0
+                    buf.append(byte_val)
             else:
                 # Uncompressed byte
                 buf.append(mem.read8(src))
@@ -375,8 +406,8 @@ def _lz77_decompress(cpu: CPU, use_16bit: bool) -> None:
             val = buf[i] | (buf[i + 1] << 8)
             mem.write16(dst + i, val)
     else:
-        for i, byte in enumerate(buf):
-            mem.write8(dst + i, byte)
+        for i, byte_val in enumerate(buf):
+            mem.write8(dst + i, byte_val)
 
 
 # ---------------------------------------------------------------------------

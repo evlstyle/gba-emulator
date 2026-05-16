@@ -1,16 +1,11 @@
+# cython: boundscheck=False, wraparound=False, cdivision=True
 """GBA DMA controller — 4 channels with configurable transfer modes."""
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
+cimport cython
 
 from .constants import (
     IRQ_DMA0,
 )
-
-if TYPE_CHECKING:
-    from .io_registers import IoRegisters
-    from .memory import Memory
 
 _TIMING_IMMEDIATE = 0
 _TIMING_VBLANK = 1
@@ -37,30 +32,32 @@ class _DMAChannel:
         'enabled',
     )
 
-    def __init__(self) -> None:
-        self.sad: int = 0
-        self.dad: int = 0
-        self.count: int = 0
-        self.control: int = 0
+    def __init__(self):
+        self.sad = 0
+        self.dad = 0
+        self.count = 0
+        self.control = 0
         # Latched (internal) values used during transfers
-        self.internal_sad: int = 0
-        self.internal_dad: int = 0
-        self.internal_count: int = 0
-        self.enabled: bool = False
+        self.internal_sad = 0
+        self.internal_dad = 0
+        self.internal_count = 0
+        self.enabled = False
 
 
 class DMA:
     """Four-channel DMA controller."""
 
-    def __init__(self) -> None:
+    def __init__(self):
         self.channels = [_DMAChannel() for _ in range(4)]
-        self.memory: Memory | None = None
-        self.io: IoRegisters | None = None
+        self.memory = None
+        self.io = None
 
     # -- Control register write ------------------------------------------------
 
-    def write_control(self, channel: int, value: int, old_value: int) -> None:
+    def write_control(self, int channel, unsigned int value, unsigned int old_value):
         """Called when a DMA channel's CNT_H is written."""
+        cdef unsigned int old_enable, new_enable
+
         ch = self.channels[channel]
         ch.control = value
         old_enable = (old_value >> 15) & 1
@@ -80,23 +77,25 @@ class DMA:
 
     # -- Trigger interface -----------------------------------------------------
 
-    def check_and_run(self, trigger: str) -> None:
+    def check_and_run(self, str trigger):
         """Run any enabled channels whose start timing matches *trigger*."""
+        cdef int ch_idx, timing_val
+
         timing = _TRIGGER_MAP.get(trigger)
         if timing is None:
             return
+        timing_val = timing
         for ch_idx in range(4):
             ch = self.channels[ch_idx]
-            if ch.enabled and self._start_timing(ch_idx) == timing:
+            if ch.enabled and self._start_timing(ch_idx) == timing_val:
                 self._run_channel(ch_idx)
 
     # -- Helpers ---------------------------------------------------------------
 
-    def _start_timing(self, channel: int) -> int:
+    def _start_timing(self, int channel):
         return (self.channels[channel].control >> 12) & 3
 
-    @staticmethod
-    def _addr_step(mode: int, unit_size: int) -> int:
+    def _addr_step(self, int mode, int unit_size):
         """Return address delta for a single transfer unit."""
         if mode == 0 or mode == 3:  # increment (3 = increment/reload for dest)
             return unit_size
@@ -104,19 +103,24 @@ class DMA:
             return -unit_size
         return 0  # fixed
 
-    def _run_channel(self, channel: int) -> None:
+    def _run_channel(self, int channel):
+        cdef unsigned int ctrl, unit_size, dest_mode, src_mode
+        cdef unsigned int src, dst, count, val
+        cdef int src_step, dst_step
+        cdef bint word32, repeat, irq
+
         if self.memory is None:
             return
 
         ch = self.channels[channel]
         ctrl = ch.control
-        word32 = bool(ctrl & (1 << 10))
+        word32 = (ctrl & (1 << 10)) != 0
         unit_size = 4 if word32 else 2
 
         dest_mode = (ctrl >> 5) & 3
         src_mode = (ctrl >> 7) & 3
-        repeat = bool(ctrl & (1 << 9))
-        irq = bool(ctrl & (1 << 14))
+        repeat = (ctrl & (1 << 9)) != 0
+        irq = (ctrl & (1 << 14)) != 0
 
         src = ch.internal_sad
         dst = ch.internal_dad
