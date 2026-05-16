@@ -1,0 +1,385 @@
+"""ARM7TDMI CPU core for the GBA emulator."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from gba.arm import execute_arm
+from gba.thumb import execute_thumb
+from gba.constants import (
+    MODE_USR, MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_ABT, MODE_UND, MODE_SYS,
+    SP, LR, PC,
+    CPSR_N_BIT, CPSR_Z_BIT, CPSR_C_BIT, CPSR_V_BIT,
+    CPSR_I_BIT, CPSR_F_BIT, CPSR_T_BIT,
+    VECTOR_IRQ, VECTOR_SWI,
+    DEFAULT_SP, ROM_START, MASK_32,
+    REG_IE, REG_IF, REG_IME,
+)
+
+if TYPE_CHECKING:
+    from typing import Any
+
+
+# Modes that have banked r13/r14
+_BANKED_MODES = (MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_ABT, MODE_UND)
+
+# Modes that have banked r8-r12 (only FIQ)
+_FIQ_BANKED = (MODE_FIQ,)
+
+
+class CPU:
+    """ARM7TDMI processor emulation."""
+
+    def __init__(self, memory: Any) -> None:
+        self.memory = memory
+
+        # 16 general-purpose registers r0-r15
+        self.registers: list[int] = [0] * 16
+
+        # Current Program Status Register
+        self.cpsr: int = MODE_SYS | (1 << CPSR_I_BIT)  # System mode, IRQs disabled
+
+        # Saved Program Status Registers (one per privileged mode)
+        self.spsr: dict[int, int] = {
+            MODE_FIQ: 0,
+            MODE_IRQ: 0,
+            MODE_SVC: 0,
+            MODE_ABT: 0,
+            MODE_UND: 0,
+        }
+
+        # Banked r13 (SP) and r14 (LR) for each mode
+        # USR and SYS share the same bank (keyed by MODE_USR)
+        self.banked_sp: dict[int, int] = {m: 0 for m in _BANKED_MODES}
+        self.banked_lr: dict[int, int] = {m: 0 for m in _BANKED_MODES}
+        self.banked_sp[MODE_USR] = 0
+        self.banked_lr[MODE_USR] = 0
+
+        # Banked r8-r12 for FIQ (and the corresponding "non-FIQ" copies)
+        self.banked_fiq_r8_r12: list[int] = [0] * 5   # FIQ's r8-r12
+        self.banked_usr_r8_r12: list[int] = [0] * 5   # non-FIQ r8-r12
+
+        # Default SP and PC
+        self.registers[SP] = DEFAULT_SP
+        self.registers[PC] = ROM_START
+
+        # Initialize the USR/SYS bank with default SP
+        self.banked_sp[MODE_USR] = DEFAULT_SP
+
+        # Halted state (set by HALT, cleared by interrupt)
+        self.halted: bool = False
+
+        # Optional reference to I/O registers for IME/IE/IF
+        self.io: Any = None
+
+        # Cycle counter
+        self.cycles: int = 0
+
+    # ─── CPSR flag properties ────────────────────────────────────────────
+
+    @property
+    def n(self) -> bool:
+        return bool(self.cpsr & (1 << CPSR_N_BIT))
+
+    @n.setter
+    def n(self, value: bool) -> None:
+        if value:
+            self.cpsr |= 1 << CPSR_N_BIT
+        else:
+            self.cpsr &= ~(1 << CPSR_N_BIT)
+
+    @property
+    def z(self) -> bool:
+        return bool(self.cpsr & (1 << CPSR_Z_BIT))
+
+    @z.setter
+    def z(self, value: bool) -> None:
+        if value:
+            self.cpsr |= 1 << CPSR_Z_BIT
+        else:
+            self.cpsr &= ~(1 << CPSR_Z_BIT)
+
+    @property
+    def c(self) -> bool:
+        return bool(self.cpsr & (1 << CPSR_C_BIT))
+
+    @c.setter
+    def c(self, value: bool) -> None:
+        if value:
+            self.cpsr |= 1 << CPSR_C_BIT
+        else:
+            self.cpsr &= ~(1 << CPSR_C_BIT)
+
+    @property
+    def v(self) -> bool:
+        return bool(self.cpsr & (1 << CPSR_V_BIT))
+
+    @v.setter
+    def v(self, value: bool) -> None:
+        if value:
+            self.cpsr |= 1 << CPSR_V_BIT
+        else:
+            self.cpsr &= ~(1 << CPSR_V_BIT)
+
+    @property
+    def thumb(self) -> bool:
+        return bool(self.cpsr & (1 << CPSR_T_BIT))
+
+    @property
+    def irq_disabled(self) -> bool:
+        return bool(self.cpsr & (1 << CPSR_I_BIT))
+
+    @property
+    def fiq_disabled(self) -> bool:
+        return bool(self.cpsr & (1 << CPSR_F_BIT))
+
+    @property
+    def mode(self) -> int:
+        return self.cpsr & 0x1F
+
+    # ─── Flag helpers ────────────────────────────────────────────────────
+
+    def set_nz(self, value: int) -> None:
+        """Set N and Z flags based on a 32-bit result value."""
+        value &= MASK_32
+        self.n = bool(value & 0x80000000)
+        self.z = value == 0
+
+    # ─── Condition evaluation ────────────────────────────────────────────
+
+    def check_condition(self, cond: int) -> bool:
+        """Evaluate an ARM condition code (bits 31-28 of an ARM instruction).
+
+        Returns True if the condition passes.
+        """
+        if cond == 0x0:   # EQ — Z set
+            return self.z
+        if cond == 0x1:   # NE — Z clear
+            return not self.z
+        if cond == 0x2:   # CS/HS — C set
+            return self.c
+        if cond == 0x3:   # CC/LO — C clear
+            return not self.c
+        if cond == 0x4:   # MI — N set
+            return self.n
+        if cond == 0x5:   # PL — N clear
+            return not self.n
+        if cond == 0x6:   # VS — V set
+            return self.v
+        if cond == 0x7:   # VC — V clear
+            return not self.v
+        if cond == 0x8:   # HI — C set and Z clear
+            return self.c and not self.z
+        if cond == 0x9:   # LS — C clear or Z set
+            return not self.c or self.z
+        if cond == 0xA:   # GE — N == V
+            return self.n == self.v
+        if cond == 0xB:   # LT — N != V
+            return self.n != self.v
+        if cond == 0xC:   # GT — Z clear and N == V
+            return not self.z and (self.n == self.v)
+        if cond == 0xD:   # LE — Z set or N != V
+            return self.z or (self.n != self.v)
+        if cond == 0xE:   # AL — always
+            return True
+        # 0xF — NV / unconditional in ARMv5+, treat as always for ARMv4
+        return True
+
+    # ─── Mode switching ──────────────────────────────────────────────────
+
+    def switch_mode(self, new_mode: int) -> None:
+        """Bank current registers and load the new mode's banked registers."""
+        old_mode = self.mode
+        if old_mode == new_mode:
+            # Just update CPSR mode bits (no banking needed)
+            self.cpsr = (self.cpsr & ~0x1F) | new_mode
+            return
+
+        # Save current SP/LR to old mode's bank if it has one
+        if old_mode in _BANKED_MODES or old_mode == MODE_USR or old_mode == MODE_SYS:
+            self._save_banked(old_mode)
+
+        # Save/restore FIQ r8-r12 if switching to/from FIQ
+        if old_mode == MODE_FIQ and new_mode != MODE_FIQ:
+            # Leaving FIQ: save FIQ r8-r12, restore normal r8-r12
+            for i in range(5):
+                self.banked_fiq_r8_r12[i] = self.registers[8 + i]
+                self.registers[8 + i] = self.banked_usr_r8_r12[i]
+        elif old_mode != MODE_FIQ and new_mode == MODE_FIQ:
+            # Entering FIQ: save normal r8-r12, load FIQ r8-r12
+            for i in range(5):
+                self.banked_usr_r8_r12[i] = self.registers[8 + i]
+                self.registers[8 + i] = self.banked_fiq_r8_r12[i]
+
+        # Update CPSR mode bits
+        self.cpsr = (self.cpsr & ~0x1F) | new_mode
+
+        # Load new mode's banked SP/LR
+        if new_mode in _BANKED_MODES or new_mode == MODE_USR or new_mode == MODE_SYS:
+            self._load_banked(new_mode)
+
+    def _save_banked(self, mode: int) -> None:
+        """Save current SP/LR into the bank for the given mode."""
+        key = self._bank_key(mode)
+        if key in self.banked_sp:
+            self.banked_sp[key] = self.registers[SP]
+            self.banked_lr[key] = self.registers[LR]
+
+    def _load_banked(self, mode: int) -> None:
+        """Load SP/LR from the bank for the given mode."""
+        key = self._bank_key(mode)
+        if key in self.banked_sp:
+            self.registers[SP] = self.banked_sp[key]
+            self.registers[LR] = self.banked_lr[key]
+
+    @staticmethod
+    def _bank_key(mode: int) -> int:
+        """USR and SYS share the same SP/LR bank."""
+        if mode == MODE_SYS:
+            return MODE_USR
+        return mode
+
+    # ─── Interrupt handling ──────────────────────────────────────────────
+
+    def check_interrupts(self) -> None:
+        """Check and raise IRQ if conditions are met."""
+        if self.irq_disabled:
+            return
+        if self.io is None:
+            return
+        ime = self.io.read_halfword(0x208)  # IME (relative I/O offset)
+        if not (ime & 1):
+            return
+        ie = self.io.read_halfword(0x200)
+        if_ = self.io.read_halfword(0x202)
+        if ie & if_:
+            self.raise_irq()
+
+    def raise_irq(self) -> None:
+        """Raise an IRQ exception."""
+        # Save CPSR to SPSR_irq
+        self.spsr[MODE_IRQ] = self.cpsr
+
+        # LR_irq = address of next instruction + 4
+        # At this point PC points to the next instruction to execute
+        lr_val = (self.registers[PC] + 4) & MASK_32
+
+        # Switch to IRQ mode
+        self.switch_mode(MODE_IRQ)
+        self.registers[LR] = lr_val
+
+        # Disable IRQs, switch to ARM mode
+        self.cpsr |= 1 << CPSR_I_BIT
+        self.cpsr &= ~(1 << CPSR_T_BIT)
+
+        # Jump to IRQ vector
+        self.registers[PC] = VECTOR_IRQ
+
+        # Un-halt
+        self.halted = False
+
+    # ─── Shift operations ────────────────────────────────────────────────
+
+    @staticmethod
+    def logical_shift_left(val: int, amount: int) -> tuple[int, int]:
+        """Logical shift left. Returns (result, carry_out)."""
+        val &= MASK_32
+        if amount == 0:
+            return val, 0
+        if amount < 32:
+            carry = (val >> (32 - amount)) & 1
+            result = (val << amount) & MASK_32
+            return result, carry
+        if amount == 32:
+            return 0, val & 1
+        # amount > 32
+        return 0, 0
+
+    @staticmethod
+    def logical_shift_right(val: int, amount: int) -> tuple[int, int]:
+        """Logical shift right. Returns (result, carry_out)."""
+        val &= MASK_32
+        if amount == 0:
+            return val, 0
+        if amount < 32:
+            carry = (val >> (amount - 1)) & 1
+            result = val >> amount
+            return result, carry
+        if amount == 32:
+            return 0, (val >> 31) & 1
+        # amount > 32
+        return 0, 0
+
+    @staticmethod
+    def arithmetic_shift_right(val: int, amount: int) -> tuple[int, int]:
+        """Arithmetic shift right. Returns (result, carry_out)."""
+        val &= MASK_32
+        if amount == 0:
+            return val, 0
+        # Convert to signed for ASR
+        if val & 0x80000000:
+            signed_val = val - 0x100000000
+        else:
+            signed_val = val
+        if amount < 32:
+            carry = (val >> (amount - 1)) & 1
+            result = (signed_val >> amount) & MASK_32
+            return result, carry
+        # amount >= 32: result is all sign bits
+        if val & 0x80000000:
+            return MASK_32, 1
+        return 0, 0
+
+    @staticmethod
+    def rotate_right(val: int, amount: int) -> tuple[int, int]:
+        """Rotate right. Returns (result, carry_out)."""
+        val &= MASK_32
+        if amount == 0:
+            return val, 0
+        amount &= 31
+        if amount == 0:
+            # Rotate by 32 — result is same, carry is bit 31
+            return val, (val >> 31) & 1
+        result = ((val >> amount) | (val << (32 - amount))) & MASK_32
+        carry = (result >> 31) & 1
+        return result, carry
+
+    # ─── Main step ───────────────────────────────────────────────────────
+
+    def step(self) -> int:
+        """Fetch, decode, and execute one instruction. Returns cycles consumed."""
+        if self.halted:
+            return 1
+
+        self.check_interrupts()
+
+        if self.thumb:
+            # Thumb mode: fetch 16-bit instruction
+            pc = self.registers[PC]
+            instruction = self.memory.read_halfword(pc)
+
+            # Set pipeline PC: in Thumb, reading PC gives instruction_addr + 4
+            self.registers[PC] = (pc + 4) & MASK_32
+
+            cycles = execute_thumb(self, instruction)
+
+            # If PC was not modified by the instruction (still at pipeline value),
+            # advance to next instruction
+            if self.registers[PC] == ((pc + 4) & MASK_32):
+                self.registers[PC] = (pc + 2) & MASK_32
+        else:
+            # ARM mode: fetch 32-bit instruction
+            pc = self.registers[PC]
+            instruction = self.memory.read_word(pc)
+
+            # Set pipeline PC: in ARM, reading PC gives instruction_addr + 8
+            self.registers[PC] = (pc + 8) & MASK_32
+
+            cycles = execute_arm(self, instruction)
+
+            # If PC was not modified, advance to next instruction
+            if self.registers[PC] == ((pc + 8) & MASK_32):
+                self.registers[PC] = (pc + 4) & MASK_32
+
+        self.cycles += cycles
+        return cycles

@@ -25,7 +25,7 @@ class Emulator:
         self.io = IoRegisters()
         self.cpu = CPU(self.memory)
         self.ppu = PPU(self.memory, self.io)
-        self.dma = DMA(self.memory)
+        self.dma = DMA()
         self.timers = Timers()
         self.input = Input()
 
@@ -33,6 +33,9 @@ class Emulator:
         self.memory.io = self.io
         self.io.dma = self.dma
         self.io.timers = self.timers
+        self.dma.memory = self.memory
+        self.dma.io = self.io
+        self.timers.io = self.io
         self.cpu.io = self.io
 
     # ------------------------------------------------------------------
