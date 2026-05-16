@@ -27,32 +27,34 @@ def main() -> None:
     parser.add_argument("--no-audio", action="store_true", help="Disable audio")
     args = parser.parse_args()
 
-    # --- Audio setup: try sounddevice for gapless streaming ---
+    # --- Pygame setup (skip mixer — we use sounddevice for audio) ---
+    pygame.display.init()
+    pygame.font.init()
+    pygame.key.set_repeat()  # ensure key module is ready
+    scale: int = args.scale
+    screen = pygame.display.set_mode((SCREEN_WIDTH * scale, SCREEN_HEIGHT * scale))
+    pygame.display.set_caption("PyGBA Emulator")
+    clock = pygame.time.Clock()
+
+    # --- Audio setup: sounddevice for gapless streaming ---
     audio_enabled = not args.no_audio
     sd_stream = None
 
     if audio_enabled:
         try:
             import sounddevice as sd
-            # Use a blocking write stream instead of callbacks for reliability
             sd_stream = sd.OutputStream(
                 samplerate=AUDIO_SAMPLE_RATE,
                 channels=2,
                 dtype='int16',
-                blocksize=0,  # let sounddevice choose
+                blocksize=0,
                 latency='low',
             )
             sd_stream.start()
-        except Exception:
+        except Exception as e:
+            print(f"Audio init failed: {e}")
             sd_stream = None
             audio_enabled = False
-
-    # --- Pygame setup (no mixer needed if using sounddevice) ---
-    pygame.init()
-    scale: int = args.scale
-    screen = pygame.display.set_mode((SCREEN_WIDTH * scale, SCREEN_HEIGHT * scale))
-    pygame.display.set_caption("PyGBA Emulator")
-    clock = pygame.time.Clock()
 
     # --- Emulator setup ---
     emu = Emulator()
@@ -85,13 +87,10 @@ def main() -> None:
 
         # ---- Push audio samples ----
         if audio_enabled and sd_stream is not None:
-            try:
-                sample_data = emu.apu.flush_samples()
-                if sample_data and len(sample_data) >= 4:
-                    arr = np.frombuffer(sample_data, dtype=np.int16).reshape(-1, 2)
-                    sd_stream.write(arr)
-            except Exception:
-                pass
+            sample_data = emu.apu.flush_samples()
+            if sample_data and len(sample_data) >= 4:
+                arr = np.frombuffer(sample_data, dtype=np.int16).reshape(-1, 2)
+                sd_stream.write(arr)
 
         # ---- Render framebuffer ----
         framebuffer = emu.get_framebuffer()
